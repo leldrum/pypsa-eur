@@ -1,0 +1,81 @@
+Running HiGHS 1.15.1 (git hash: n/a): Copyright (c) 2026 under MIT licence terms
+Includes third-party software components, see THIRD_PARTY_NOTICES.md for full details
+LP linopy-problem-wti0d6jw has 1187 rows; 562 cols; 2429 nonzeros
+Coefficient ranges:
+  Matrix  [3e-02, 3e+01]
+  Cost    [2e-01, 2e+04]
+  Bound   [0e+00, 0e+00]
+  RHS     [2e+01, 2e+06]
+WARNING: Problem has some excessively large row bounds
+WARNING:    Consider scaling the    bounds by 1e-1, or setting the user_bound_scale option to -1
+Presolving model
+614 rows, 553 cols, 1827 nonzeros 0s
+Dependent equations search running on 105 equations with time limit of 1000.00s
+Dependent equations search removed 0 rows and 0 nonzeros in 0.00s (limit = 1000.00s)
+572 rows, 511 cols, 1792 nonzeros 0s
+Presolve reductions: rows 572(-615); columns 511(-51); nonzeros 1792(-637) 
+Solving the presolved LP
+IPX model has 572 rows, 511 columns and 1792 nonzeros
+Input
+    Number of variables:                                511
+    Number of free variables:                           28
+    Number of constraints:                              572
+    Number of equality constraints:                     105
+    Number of matrix entries:                           1792
+    Matrix range:                                       [3e-02, 3e+01]
+    RHS range:                                          [7e+02, 2e+06]
+    Objective range:                                    [1e-02, 2e+04]
+    Bounds range:                                       [2e+01, 4e+04]
+Preprocessing
+    Dualized model:                                     no
+    Number of dense columns:                            0
+    Range of scaling factors:                           [5.00e-01, 2.00e+00]
+    Scaled cost norm:                                   18176.2
+    Scaled bounds norm:                                 958904
+IPX version 1.0
+Interior point solve
+ Iter       primal obj         dual obj       pinf       dinf       gap      time
+   0    2.35033273e+08  -2.06951069e+09   1.09e-02   3.85e-01  2.51e+00       0.0
+   1    1.20383097e+09  -1.66101942e+09   2.89e-03   7.60e-02  1.25e+01       0.0
+ Constructing starting basis...
+ Iter       primal obj         dual obj       pinf       dinf       gap      time
+   2    1.01282812e+09  -5.56818756e+08   1.45e-04   1.68e-02  6.88e+00       0.0
+   3    6.68933740e+08  -3.48042137e+08   4.42e-05   4.10e-03  6.34e+00       0.0
+   4    3.48467809e+08  -1.50283653e+07   7.50e-06   1.29e-03  2.18e+00       0.0
+   5    2.48130536e+08   9.47762492e+07   1.48e-06   2.01e-04  8.94e-01       0.0
+   6    1.89743941e+08   1.30628851e+08   4.27e-07   3.80e-05  3.69e-01       0.0
+   7    1.66646412e+08   1.40028468e+08   1.31e-07   1.36e-05  1.74e-01       0.0
+   8    1.55872497e+08   1.45863725e+08   2.76e-08   3.93e-06  6.63e-02       0.0
+   9    1.50882572e+08   1.47819212e+08   1.05e-09   1.56e-06  2.05e-02       0.0
+  10    1.50087756e+08   1.49057675e+08   3.36e-10   3.77e-07  6.89e-03       0.0
+  11    1.49757715e+08   1.49346021e+08   1.12e-10   1.23e-07  2.75e-03       0.0
+  12    1.49599044e+08   1.49472356e+08   2.77e-11   2.72e-08  8.47e-04       0.0
+  13*   1.49528497e+08   1.49513779e+08   2.15e-12   3.86e-09  9.84e-05       0.0
+Summary
+    Runtime:                                            0.01s
+    Status interior point solve:                        optimal
+    Status crossover:                                   not run
+    objective value:                                    1.49528497e+08
+    interior solution primal residual (abs/rel):        4.13e-06 / 2.15e-12
+    interior solution dual residual (abs/rel):          4.00e-03 / 2.20e-07
+    interior solution objective gap (abs/rel):          1.48e+04 / 9.89e-05
+Ipx: IPM       optimal
+WARNING: Solution optimality conditions: Before postsolve
+num/max      0 /        0 (relative      0 /        0) primal infeasibilities     (tolerance = 1e-05)
+num/max      0 /        0 (relative      0 /        0)   dual infeasibilities     (tolerance = 1e-05)
+num/max    540 / 4.13e-06 (relative      0 / 7.98e-10) primal residual errors     (tolerance = 1e-07)
+num/max    264 /    0.004 (relative    264 /    0.004)   dual residual errors     (tolerance = 1e-07)
+                                         1 / 4.15e-05  P-D objective error        (tolerance = 1e-07)
+WARNING: LP solver claims optimality, but with
+WARNING:    num/max    264 /    0.004 relative   dual residual errors (tolerance = 1e-07)
+WARNING:                     4.15e-05 relative P-D objective error    (tolerance = 1e-07)
+WARNING: Model status changed from "Optimal" to "Unknown" since relative violation of tolerances is    4e+04
+
+Performed postsolve
+
+Model name          : linopy-problem-wti0d6jw
+Model status        : Unknown
+IPM       iterations: 13
+Objective value     :  1.4952849699e+08
+P-D objective error :  4.1518404201e-05
+HiGHS run time      :          0.01
