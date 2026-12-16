@@ -10,9 +10,11 @@ rule build_electricity_demand:
         countries=config_provider("countries"),
         load=config_provider("load"),
     input:
-        reported=ancient("data/electricity_demand_raw.csv"),
+        opsd=f"{OPSD_DEMAND_DATA['folder']}/electricity_demand_opsd_raw.csv",
+        entsoe=f"{ENTSOE_DEMAND_DATA['folder']}/electricity_demand_entsoe_raw.csv",
+        neso=f"{NESO_DEMAND_DATA['folder']}/electricity_demand_neso_raw.csv",
         synthetic=lambda w: (
-            ancient("data/load_synthetic_raw.csv")
+            f"{SYNTHETIC_ELECTRICITY_DEMAND_DATASET['folder']}/load_synthetic_raw.csv"
             if config_provider("load", "supplement_synthetic")(w)
             else []
         ),
@@ -58,7 +60,9 @@ def input_base_network(w):
     base_network = config_provider("electricity", "base_network")(w)
     osm_prebuilt_version = config_provider("electricity", "osm-prebuilt-version")(w)
     components = {"buses", "lines", "links", "converters", "transformers"}
-    if base_network == "osm-raw":
+    if base_network == "osm":
+        inputs = {c: f"{OSM_DATASET['folder']}/{c}.csv" for c in components}
+    elif base_network == "osm-raw":
         inputs = {c: resources(f"osm-raw/build/{c}.csv") for c in components}
     elif base_network == "osm-prebuilt":
         inputs = {
@@ -68,15 +72,23 @@ def input_base_network(w):
         inputs = {c: f"data/{base_network}/{c}.csv" for c in components}
         inputs["parameter_corrections"] = "data/parameter_corrections.yaml"
         inputs["links_p_nom"] = "data/links_p_nom.csv"
+    else:
+        raise ValueError(
+            f"Unsupported electricity.base_network value: {base_network!r}"
+        )
     return inputs
 
 
 rule base_network:
     params:
+        base_network=config_provider("electricity", "base_network"),
+        osm_version=OSM_DATASET["version"],
+        voltages=config_provider("electricity", "voltages"),
         countries=config_provider("countries"),
         snapshots=config_provider("snapshots"),
         drop_leap_day=config_provider("enable", "drop_leap_day"),
         lines=config_provider("lines"),
+        links=config_provider("links"),
         transformers=config_provider("transformers"),
         clustering=config_provider("clustering", "mode"),
         admin_levels=config_provider("clustering", "administrative"),
@@ -106,10 +118,13 @@ rule base_network:
 
 rule build_osm_boundaries:
     input:
-        json="data/osm-boundaries/json/{country}_adm1.json",
-        eez=ancient("data/eez/World_EEZ_v12_20231025_LR/eez_v12_lowres.gpkg"),
+        json=f"{OSM_BOUNDARIES_DATASET['folder']}/{{country}}_adm1.json",
+        eez=ancient(
+            f"{EEZ_DATASET['folder']}/World_EEZ_{EEZ_DATASET['version']}_LR/"
+            f"eez_{EEZ_DATASET['version'].split('_')[0]}_lowres.gpkg"
+        ),
     output:
-        boundary="data/osm-boundaries/build/{country}_adm1.geojson",
+        boundary=f"{OSM_BOUNDARIES_DATASET['folder']}/build/{{country}}_adm1.geojson",
     log:
         "logs/build_osm_boundaries_{country}.log",
     threads: 1
@@ -121,25 +136,75 @@ rule build_osm_boundaries:
         "../scripts/build_osm_boundaries.py"
 
 
-rule build_shapes:
+rule build_offshore_shapes:
     params:
         countries=config_provider("countries"),
     input:
-        eez=ancient("data/eez/World_EEZ_v12_20231025_LR/eez_v12_lowres.gpkg"),
-        nuts3_2021="data/nuts/NUTS_RG_01M_2021_4326_LEVL_3.geojson",
-        ba_adm1="data/osm-boundaries/build/BA_adm1.geojson",
-        md_adm1="data/osm-boundaries/build/MD_adm1.geojson",
-        ua_adm1="data/osm-boundaries/build/UA_adm1.geojson",
-        xk_adm1="data/osm-boundaries/build/XK_adm1.geojson",
-        nuts3_gdp="data/jrc-ardeco/ARDECO-SUVGDP.2021.table.csv",
-        nuts3_pop="data/jrc-ardeco/ARDECO-SNPTD.2021.table.csv",
-        other_gdp="data/bundle/GDP_per_capita_PPP_1990_2015_v2.nc",
-        other_pop="data/bundle/ppp_2019_1km_Aggregated.tif",
+        eez=ancient(
+            f"{EEZ_DATASET['folder']}/World_EEZ_{EEZ_DATASET['version']}_LR/"
+            f"eez_{EEZ_DATASET['version'].split('_')[0]}_lowres.gpkg"
+        ),
+    output:
+        offshore_shapes=resources("offshore_shapes.geojson"),
+    log:
+        logs("build_offshore_shapes.log"),
+    benchmark:
+        benchmarks("build_offshore_shapes")
+    threads: 1
+    resources:
+        mem_mb=1500,
+    conda:
+        "../envs/environment.yaml"
+    script:
+        "../scripts/build_offshore_shapes.py"
+
+
+rule build_nuts3_shapes:
+    params:
+        countries=config_provider("countries"),
+    input:
+        nuts3_2021=(
+            f"{EU_NUTS2021_DATASET['folder']}/ref-nuts-2021-01m.geojson/"
+            "NUTS_RG_01M_2021_4326_LEVL_3.geojson"
+        ),
+        ba_adm1=f"{OSM_BOUNDARIES_DATASET['folder']}/build/BA_adm1.geojson",
+        md_adm1=f"{OSM_BOUNDARIES_DATASET['folder']}/build/MD_adm1.geojson",
+        ua_adm1=f"{OSM_BOUNDARIES_DATASET['folder']}/build/UA_adm1.geojson",
+        xk_adm1=f"{OSM_BOUNDARIES_DATASET['folder']}/build/XK_adm1.geojson",
+        offshore_shapes=resources("offshore_shapes.geojson"),
+        nuts3_gdp=f"{JRC_ARDECO_DATASET['folder']}/ARDECO-SUVGDP.2021.table.csv",
+        nuts3_pop=f"{JRC_ARDECO_DATASET['folder']}/ARDECO-SNPTD.2021.table.csv",
+        bidding_zones=(
+            f"{BIDDING_ZONES_ENTSOEPY_DATASET['folder']}/bidding_zones_entsoepy.geojson"
+        ),
+        other_gdp=(
+            f"{GDP_PER_CAPITA_DATASET['folder']}/GDP_per_capita_PPP_1990_2015_v2.nc"
+        ),
+        other_pop=(
+            f"{POPULATION_COUNT_DATASET['folder']}/ppp_2019_1km_Aggregated.tif"
+        ),
+    output:
+        nuts3_shapes=resources("nuts3_shapes.geojson"),
+    log:
+        logs("build_nuts3_shapes.log"),
+    benchmark:
+        benchmarks("build_nuts3_shapes")
+    threads: 1
+    resources:
+        mem_mb=3000,
+    conda:
+        "../envs/environment.yaml"
+    script:
+        "../scripts/build_nuts3_shapes.py"
+
+
+rule build_shapes:
+    input:
+        nuts3_shapes=resources("nuts3_shapes.geojson"),
+        offshore_shapes=resources("offshore_shapes.geojson"),
     output:
         country_shapes=resources("country_shapes.geojson"),
-        offshore_shapes=resources("offshore_shapes.geojson"),
         europe_shape=resources("europe_shape.geojson"),
-        nuts3_shapes=resources("nuts3_shapes.geojson"),
     log:
         logs("build_shapes.log"),
     benchmark:
@@ -178,7 +243,7 @@ if config["enable"].get("build_cutout", False):
 
 rule build_ship_raster:
     input:
-        ship_density="data/shipdensity_global.zip",
+        ship_density=f"{SHIP_RASTER_DATASET['folder']}/shipdensity_global.zip",
         cutout=lambda w: input_cutout(w),
     output:
         resources("shipdensity_raster.tif"),
@@ -202,7 +267,7 @@ rule determine_availability_matrix_MD_UA:
         wdpa="data/WDPA.gpkg",
         wdpa_marine="data/WDPA_WDOECM_marine.gpkg",
         gebco=lambda w: (
-            "data/bundle/gebco/GEBCO_2014_2D.nc"
+            f"{GEBCO_DATASET['folder']}/GEBCO_2014_2D.nc"
             if config_provider("renewable", w.technology)(w).get("max_depth")
             else []
         ),
@@ -252,29 +317,30 @@ def input_ua_md_availability_matrix(w):
 
 rule determine_availability_matrix:
     params:
-        renewable=config_provider("renewable"),
+        technology=lambda w: config_provider("renewable", w.technology)(w),
+        disable_progressbar=config_provider("run", "disable_progressbar"),
+        show_progress=config_provider("atlite", "show_progress"),
+        plot_availability_matrix=config_provider("atlite", "plot_availability_matrix"),
     input:
         unpack(input_ua_md_availability_matrix),
-        corine=ancient("data/bundle/corine/g250_clc06_V18_5.tif"),
+        corine=f"{CORINE_DATASET['folder']}/corine.tif",
         natura=lambda w: (
-            "data/bundle/natura/natura.tiff"
+            f"{NATURA_DATASET['folder']}/natura.tiff"
             if config_provider("renewable", w.technology, "natura")(w)
             else []
         ),
         luisa=lambda w: (
-            "data/LUISA_basemap_020321_50m.tif"
+            f"{LUISA_LAND_COVER_DATASET['folder']}/LUISA_basemap_020321_50m.tif"
             if config_provider("renewable", w.technology, "luisa")(w)
             else []
         ),
-        gebco=ancient(
-            lambda w: (
-                "data/bundle/gebco/GEBCO_2014_2D.nc"
-                if (
-                    config_provider("renewable", w.technology)(w).get("max_depth")
-                    or config_provider("renewable", w.technology)(w).get("min_depth")
-                )
-                else []
+        gebco=lambda w: (
+            f"{GEBCO_DATASET['folder']}/GEBCO_2014_2D.nc"
+            if (
+                config_provider("renewable", w.technology)(w).get("max_depth")
+                or config_provider("renewable", w.technology)(w).get("min_depth")
             )
+            else []
         ),
         ship_density=lambda w: (
             resources("shipdensity_raster.tif")
@@ -292,7 +358,7 @@ rule determine_availability_matrix:
             w, config_provider("renewable", w.technology, "cutout")(w)
         ),
     output:
-        resources("availability_matrix_{clusters}_{technology}.nc"),
+        nc=resources("availability_matrix_{clusters}_{technology}.nc"),
     log:
         logs("determine_availability_matrix_{clusters}_{technology}.log"),
     benchmark:
@@ -310,7 +376,9 @@ rule build_renewable_profiles:
     params:
         snapshots=config_provider("snapshots"),
         drop_leap_day=config_provider("enable", "drop_leap_day"),
-        renewable=config_provider("renewable"),
+        technology=lambda w: config_provider("renewable", w.technology)(w),
+        disable_progressbar=config_provider("run", "disable_progressbar"),
+        show_progress=config_provider("atlite", "show_progress"),
     input:
         availability_matrix=resources("availability_matrix_{clusters}_{technology}.nc"),
         offshore_shapes=resources("offshore_shapes.geojson"),
@@ -371,7 +439,9 @@ rule build_hydro_profile:
         country_shapes=resources("country_shapes.geojson"),
         eia_hydro_generation="data/eia_hydro_annual_generation.csv",
         eia_hydro_capacity="data/eia_hydro_annual_capacity.csv",
-        era5_runoff="data/bundle/era5-runoff-per-country.csv",
+        era5_runoff=(
+            f"{COUNTRY_RUNOFF_DATASET['folder']}/era5-runoff-per-country.csv"
+        ),
         cutout=lambda w: input_cutout(
             w, config_provider("renewable", "hydro", "cutout")(w)
         ),
@@ -506,11 +576,23 @@ def input_class_regions(w):
 rule build_electricity_demand_base:
     params:
         distribution_key=config_provider("load", "distribution_key"),
+        substation_only=config_provider("load", "substation_only"),
     input:
         base_network=resources("networks/base_s.nc"),
         regions=resources("regions_onshore_base_s.geojson"),
         nuts3=resources("nuts3_shapes.geojson"),
         load=resources("electricity_demand.csv"),
+        raster=(
+            f"{ENERGY_ATLAS_DATASET['folder']}/electricity_tot_demand_2019.tif"
+        ),
+        gb_excel=(
+            f"{DESNZ_ELECTRICITY_CONSUMPTION_DATASET['folder']}/"
+            "Subnational_electricity_consumption_statistics_2005-2024.xlsx"
+        ),
+        gb_geojson=(
+            f"{ONS_LAD_DATASET['folder']}/"
+            "Local_Authority_Districts_May_2024_Boundaries__UK_BSC.geojson"
+        ),
     output:
         resources("electricity_demand_base_s.nc"),
     log:
@@ -554,6 +636,7 @@ rule simplify_network:
         mode=config_provider("clustering", "mode"),
         administrative=config_provider("clustering", "administrative"),
         simplify_network=config_provider("clustering", "simplify_network"),
+        line_types=config_provider("lines", "types"),
         cluster_network=config_provider("clustering", "cluster_network"),
         aggregation_strategies=config_provider(
             "clustering", "aggregation_strategies", default={}
@@ -593,6 +676,8 @@ def input_custom_busmap(w):
 
 
 rule cluster_network:
+    wildcard_constraints:
+        clusters=r"\d+",
     params:
         countries=config_provider("countries"),
         mode=config_provider("clustering", "mode"),
@@ -622,7 +707,10 @@ rule cluster_network:
         ),
         load=resources("electricity_demand_base_s.nc"),
         exchange=("data/cross_border_flows.csv"),
-        nuts1_regions=("data/nuts/NUTS_RG_01M_2021_4326_LEVL_1.geojson"),
+        nuts1_regions=(
+            f"{EU_NUTS2021_DATASET['folder']}/ref-nuts-2021-01m.geojson/"
+            "NUTS_RG_01M_2021_4326_LEVL_1.geojson"
+        ),
     output:
         network=resources("networks/base_s_{clusters}.nc"),
         regions_onshore=resources("regions_onshore_base_s_{clusters}.geojson"),
@@ -690,8 +778,9 @@ rule add_electricity:
         unpack(input_class_regions),
         unpack(input_conventional),
         base_network=resources("networks/base_s_{clusters}.nc"),
-        tech_costs=lambda w: resources(
-            f"costs_{config_provider('costs', 'year')(w)}.csv"
+        tech_costs=lambda w: (
+            f"{COSTS_DATASET['folder']}/costs_"
+            f"{config_provider('costs', 'year')(w) or config_provider('planning_horizons')(w)[-1]}.csv"
         ),
         regions=resources("regions_onshore_base_s_{clusters}.geojson"),
         powerplants=resources("powerplants_s_{clusters}.csv"),
@@ -722,27 +811,23 @@ rule add_electricity:
 
 
 rule prepare_network:
+    wildcard_constraints:
+        clusters=r"\d+",
+        opts=r".*",
     params:
-        time_resolution=config_provider("clustering", "temporal", "resolution_elec"),
+        electricity=config_provider("electricity"),
         links=config_provider("links"),
         lines=config_provider("lines"),
-        co2base=config_provider("electricity", "co2base"),
-        co2limit_enable=config_provider("electricity", "co2limit_enable", default=False),
-        co2limit=config_provider("electricity", "co2limit"),
-        gaslimit_enable=config_provider("electricity", "gaslimit_enable", default=False),
-        gaslimit=config_provider("electricity", "gaslimit"),
-        max_hours=config_provider("electricity", "max_hours"),
         costs=config_provider("costs"),
-        adjustments=config_provider("adjustments", "electricity"),
-        autarky=config_provider("electricity", "autarky", default={}),
-        drop_leap_day=config_provider("enable", "drop_leap_day"),
-        transmission_limit=config_provider("electricity", "transmission_limit"),
+        foresight=config_provider("foresight"),
+        horizons=config_provider("planning_horizons"),
     input:
-        resources("networks/base_s_{clusters}_elec.nc"),
-        tech_costs=lambda w: resources(
-            f"costs_{config_provider('costs', 'year')(w)}.csv"
+        network=resources("networks/base_s_{clusters}_elec.nc"),
+        co2_price=lambda w: (
+            resources("co2_price.csv")
+            if config_provider("costs", "emission_prices", "dynamic")(w)
+            else []
         ),
-        co2_price=lambda w: resources("co2_price.csv") if "Ept" in w.opts else [],
     output:
         resources("networks/base_s_{clusters}_elec_{opts}.nc"),
     log:

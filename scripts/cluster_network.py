@@ -188,12 +188,15 @@ def distribute_n_clusters_to_countries(
     )
 
     m = linopy.Model()
+    groups = pd.RangeIndex(len(L), name="group")
     clusters = m.add_variables(
-        lower=1, upper=N, coords=[L.index], name="n", integer=True
+        lower=1, upper=N.to_numpy(), coords={"group": groups}, name="n", integer=True
     )
     m.add_constraints(clusters.sum() == n_clusters, name="tot")
     # leave out constant in objective (L * n_clusters) ** 2
-    m.objective = (clusters * clusters - 2 * clusters * L * n_clusters).sum()
+    m.objective = (
+        clusters * clusters - 2 * clusters * L.to_numpy() * n_clusters
+    ).sum()
     if solver_name == "gurobi":
         logging.getLogger("gurobipy").propagate = False
     elif solver_name not in ["scip", "cplex", "xpress", "copt", "mosek"]:
@@ -202,7 +205,7 @@ def distribute_n_clusters_to_countries(
         )
         solver_name = "scip"
     m.solve(solver_name=solver_name)
-    return m.solution["n"].to_series().astype(int)
+    return pd.Series(m.solution["n"].to_numpy(), index=L.index).astype(int)
 
 
 def busmap_for_n_clusters(
@@ -270,9 +273,9 @@ def clustering_for_n_clusters(
     if aggregation_strategies is None:
         aggregation_strategies = dict()
 
-    line_strategies = aggregation_strategies.get("lines", dict())
+    line_strategies = dict(aggregation_strategies.get("lines", {}))
 
-    bus_strategies = aggregation_strategies.get("buses", dict())
+    bus_strategies = dict(aggregation_strategies.get("buses", {}))
     bus_strategies.setdefault("substation_lv", lambda x: bool(x.sum()))
     bus_strategies.setdefault("substation_off", lambda x: bool(x.sum()))
 
@@ -693,6 +696,7 @@ if __name__ == "__main__":
 
     
     nc.meta = dict(snakemake.config, **dict(wildcards=dict(snakemake.wildcards)))
+
     nc.export_to_netcdf(snakemake.output.network)
 
     logger.info(

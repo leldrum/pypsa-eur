@@ -278,7 +278,8 @@ def bidding_zone_map(
     regions : geopandas.GeoDataFrame
         The regions GeoDataFrame with a 'country' column
     bidding_zones : geopandas.GeoDataFrame
-        The bidding zones GeoDataFrame with a 'zone_name' and "country" column.
+        The bidding zones GeoDataFrame with a 'zone_name' and optionally a
+        'country' column.
 
     Returns
     -------
@@ -290,6 +291,11 @@ def bidding_zone_map(
 
     logger.info("Mapping bidding zones to regions based on maximum overlap area")
 
+    if "zone_name" not in bidding_zones.columns and "zoneName" in bidding_zones.columns:
+        bidding_zones = bidding_zones.rename(columns={"zoneName": "zone_name"})
+    if "zone_name" not in bidding_zones.columns:
+        raise ValueError("Bidding zones must have a 'zone_name' or 'zoneName' column")
+
     # Get unique countries in regions
     countries = regions["country"].unique()
 
@@ -299,8 +305,22 @@ def bidding_zone_map(
         country_sel = regions["country"] == country
         country_regions = regions.loc[country_sel].copy()
 
-        # Get bidding zones for this country
-        country_bidding_zones = bidding_zones[bidding_zones.country == country]
+        # Some sources only provide zone names, so use geographic overlap to
+        # identify the zones belonging to each country.
+        if "country" in bidding_zones.columns:
+            country_bidding_zones = bidding_zones[
+                bidding_zones["country"] == country
+            ]
+        else:
+            country_regions_in_zones_crs = (
+                country_regions
+                if country_regions.crs == bidding_zones.crs
+                else country_regions.to_crs(bidding_zones.crs)
+            )
+            country_geometry = country_regions_in_zones_crs.geometry.union_all()
+            country_bidding_zones = bidding_zones[
+                bidding_zones.geometry.intersects(country_geometry)
+            ]
 
         if country_regions.empty or country_bidding_zones.empty:
             logger.debug(

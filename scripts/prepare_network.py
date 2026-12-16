@@ -30,7 +30,9 @@ import pypsa
 from pypsa.common import expand_series
 
 from scripts._helpers import (
+    configure_logging,
     get,
+    set_scenario_config,
 )
 from scripts.co2_budget import (
     bound_value_for_horizon,
@@ -498,3 +500,21 @@ def main(
         line_max_pu=params.lines["s_max_pu"],
         link_max_pu=params.links["p_max_pu"],
     )
+
+
+if __name__ == "__main__":
+    if "snakemake" not in globals():
+        from scripts._helpers import mock_snakemake
+
+        snakemake = mock_snakemake("prepare_network", clusters=60, opts="")
+    configure_logging(snakemake)
+    set_scenario_config(snakemake)
+
+    n = pypsa.Network(snakemake.input.network)
+    nyears = n.snapshot_weightings.objective.sum() / 8760.0
+    main(n, snakemake.input, snakemake.params, nyears, snakemake.params.horizons[-1])
+
+    n.meta["snakemake_config"] = dict(
+        snakemake.config, wildcards=dict(snakemake.wildcards)
+    )
+    n.export_to_netcdf(snakemake.output[0])

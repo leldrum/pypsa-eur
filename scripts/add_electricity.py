@@ -458,7 +458,15 @@ def attach_load(
     )
 
     # apply clustering busmap
-    busmap = pd.read_csv(busmap_fn, dtype=str).set_index("Bus").squeeze()
+    busmap_df = pd.read_csv(busmap_fn, dtype=str)
+    if {"name", "busmap"}.issubset(busmap_df.columns):
+        busmap = busmap_df.set_index("name")["busmap"]
+    elif "Bus" in busmap_df.columns:
+        busmap = busmap_df.set_index("Bus").squeeze()
+    else:
+        raise ValueError(
+            "Busmap must contain either 'name' and 'busmap' columns or a 'Bus' column"
+        )
     load = load.groupby(busmap).sum().T
 
     logger.info(f"Load data scaled by factor {scaling}.")

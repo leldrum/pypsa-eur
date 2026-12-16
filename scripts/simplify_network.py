@@ -36,11 +36,10 @@ import scipy as sp
 from pypsa.clustering.spatial import busmap_by_stubs, get_clustering_from_busmap
 from scipy.sparse.csgraph import connected_components, dijkstra
 
-from scripts._helpers import configure_logging, set_scenario_config
+from scripts._helpers import configure_logging, sanitize_busmap, set_scenario_config
 from scripts.cluster_network import (
     busmap_for_admin_regions,
     cluster_regions,
-    sanitize_busmap,
 )
 
 logger = logging.getLogger(__name__)
@@ -434,7 +433,7 @@ if __name__ == "__main__":
     buses_prev, lines_prev, links_prev = len(n.buses), len(n.lines), len(n.links)
 
     if params.simplify_network["to_380"]:
-        linetype_380 = params.linetype_380
+        linetype_380 = params.line_types[380.0]
         n, trafo_map = simplify_network_to_380(n, linetype_380)
     else:
         trafo_map = n.buses.index.to_series()
@@ -505,7 +504,7 @@ if __name__ == "__main__":
     busmap_s = sanitize_busmap(busmap_s)
     busmap_s.to_csv(snakemake.output.busmap)
 
-    for which in ["onshore_regions", "offshore_regions"]:
+    for which in ["regions_onshore", "regions_offshore"]:
         regions = gpd.read_file(snakemake.input[which])
         clustered_regions = cluster_regions(busmaps, regions, with_country=True)
         clustered_regions.to_file(snakemake.output[which])

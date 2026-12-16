@@ -1765,10 +1765,10 @@ if __name__ == "__main__":
     n.export_to_netcdf(snakemake.output.base_network)
 
     # Export shapes
-    onshore_shapes.to_file(snakemake.output.onshore_regions)
+    onshore_shapes.to_file(snakemake.output.regions_onshore)
     # append_bus_shapes(n, shapes, "onshore")
 
-    offshore_shapes.to_file(snakemake.output.offshore_regions)
+    offshore_shapes.to_file(snakemake.output.regions_offshore)
     # append_bus_shapes(n, offshore_shapes, "offshore")
 
     # Convert contains columns into strings (pyogrio-friendly)

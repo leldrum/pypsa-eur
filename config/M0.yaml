@@ -25,8 +25,7 @@ countries: ['FR']
 
 snapshots:
   start: "2023-01-01"
-  end: "2023-12-31"
-  inclusive: 'both'
+  end: "2023-12-31 23:00"
 
 electricity:
   co2limit_enable: false
@@ -107,7 +106,9 @@ transmission_projects:
 solving:
   options:
     curtailment_mode: true
-    load_shedding: 15
+    load_shedding:
+      enable: true
+      default_cost: 15
     io_api: direct
 
   solver:
