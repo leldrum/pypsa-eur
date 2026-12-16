@@ -4,38 +4,68 @@
 
 
 """
-Cluster the simplified network to the configured number of zones with aggregated buses and transmission corridors.
+Creates networks clustered to ``{cluster}`` number of zones with aggregated
+buses and transmission corridors.
 
-A busmap assigns every bus to a cluster according to the clustering mode:
-k-means, hierarchical agglomerative clustering (HAC) on the weather features
-from [build_hac_features][], or greedy modularity on the network graph, with
-the number of clusters distributed across countries in proportion to load
-(adjustable via `clustering.focus_weights`); administrative regions; or a
-custom busmap or set of bus shapes. Buses, lines and links are then aggregated
-with [pypsa.clustering.spatial](https://github.com/PyPSA/PyPSA/blob/master/pypsa/clustering/spatial.py)
-using the configured aggregation strategies, the onshore and offshore regions
-are dissolved accordingly, and selected groups of regions can be merged into
-copperplates.
+Outputs
+-------
 
-!!! note "Is it possible to run the model without [simplify_network][]?"
-    No, the clustering methods in `pypsa.clustering.spatial` do not work
-    reliably with multiple voltage levels and transformers.
+- ``resources/regions_onshore_base_s_{clusters}.geojson``:
 
-Exemplary unsolved networks clustered to 512, 256, 128 and 37 nodes:
+    .. image:: img/regions_onshore_base_s_X.png
+        :scale: 33 %
 
-![](../img/clustered_512.png)
+- ``resources/regions_offshore_base_s_{clusters}.geojson``:
 
-![](../img/clustered_256.png)
+    .. image:: img/regions_offshore_base_s_X.png
+        :scale: 33 %
 
-![](../img/clustered_128.png)
+- ``resources/busmap_base_s_{clusters}.csv``: Mapping of buses from ``networks/base.nc`` to ``networks/base_s_{clusters}.nc``;
+- ``resources/linemap_base_s_{clusters}.csv``: Mapping of lines from ``networks/base.nc`` to ``networks/base_s_{clusters}.nc``;
+- ``networks/base_s_{clusters}.nc``:
 
-![](../img/clustered_37.png)
+    .. image:: img/base_s_X.png
+        :scale: 40  %
+
+Description
+-----------
+
+.. note::
+
+    **Is it possible to run the model without the** ``simplify_network`` **rule?**
+
+        No, the network clustering methods in the PyPSA module
+        `pypsa.clustering.spatial <https://github.com/PyPSA/PyPSA/blob/master/pypsa/clustering/spatial.py>`_
+        do not work reliably with multiple voltage levels and transformers.
+
+Exemplary unsolved network clustered to 512 nodes:
+
+.. image:: img/base_s_512.png
+    :scale: 40  %
+    :align: center
+
+Exemplary unsolved network clustered to 256 nodes:
+
+.. image:: img/base_s_256.png
+    :scale: 40  %
+    :align: center
+
+Exemplary unsolved network clustered to 128 nodes:
+
+.. image:: img/base_s_128.png
+    :scale: 40  %
+    :align: center
+
+Exemplary unsolved network clustered to 37 nodes:
+
+.. image:: img/base_s_37.png
+    :scale: 40  %
+    :align: center
 """
 
 import logging
 import warnings
 from functools import reduce
-from typing import Any
 
 import geopandas as gpd
 import linopy
@@ -55,9 +85,11 @@ from scipy.sparse.csgraph import connected_components
 from shapely.algorithms.polylabel import polylabel
 from shapely.geometry import MultiPolygon, Polygon
 
-from scripts._helpers import configure_logging, sanitize_busmap, set_scenario_config
+from scripts._helpers import configure_logging, set_scenario_config
 
 PD_GE_2_2 = parse(pd.__version__) >= Version("2.2")
+
+warnings.filterwarnings(action="ignore", category=UserWarning)
 idx = pd.IndexSlice
 logger = logging.getLogger(__name__)
 
@@ -66,152 +98,13 @@ DISTANCE_CRS = "EPSG:3035"
 BUS_TOL = 500  # meters
 
 
-def normed(x: pd.Series) -> pd.Series:
+def normed(x):
     return (x / x.sum()).fillna(0.0)
 
 
 def weighting_for_country(df: pd.DataFrame, weights: pd.Series) -> pd.Series:
     w = normed(weights.reindex(df.index, fill_value=0))
     return (w * (100 / w.max())).clip(lower=1).astype(int)
-
-
-def busmap_from_shapes(
-    n: pypsa.Network,
-    shapes: gpd.GeoDataFrame,
-    buses: pd.DataFrame = None,
-    cluster_names: str = "name",
-    per_country: bool = False,
-) -> pd.Series:
-    """
-    Create a busmap from target shapes.
-
-    This function takes into account the coordinates of the buses assigns the buses to
-    the closest, preferably covering shape in the set of target shapes.
-
-    For the subset of buses which are not covered by target shapes, the geographically
-    nearest shape is assigned.
-
-    If "per_country" is True, the function assigns buses to shapes based on the country of the buses and the shapes.
-
-    Parameters
-    ----------
-    n : pypsa.Network
-        Non-clustered network.
-    shapes : geopandas.GeoDataFrame
-        Non-overlapping target shapes.
-    buses : pd.DataFrame, optional
-        Buses to be assigned to target shapes. If None, n.buses is used.
-    cluster_names : str, optional
-        Column name of the shapes to be used as cluster names.
-    per_country : Bool, optional
-        Apply the function to buses based on country.
-
-    Returns
-    -------
-    pd.Series
-        busmap with index of buses and values of shape names.
-    """
-    if not isinstance(shapes, gpd.GeoDataFrame):
-        raise TypeError("Shapes must be a gpd.GeoDataFrame object")
-
-    if buses is None:
-        buses = n.buses
-
-    if per_country:
-        logger.info("Assigning buses to target shapes based on country.")
-        if "country" not in shapes.columns:
-            raise ValueError(
-                "Shapes must contain a 'country' column for per-country assignment."
-            )
-        if not set(shapes.country).issuperset(buses.country):
-            logger.warning("Not all countries in buses are covered by target shapes.")
-        busmaps = []
-        for country in buses.country.unique():
-            country_buses = buses[buses.country == country]
-            country_shapes = shapes[shapes.country == country]
-            busmaps.append(
-                busmap_from_shapes(
-                    n,
-                    country_shapes,
-                    country_buses,
-                    cluster_names=cluster_names,
-                    per_country=False,
-                )
-            )
-        busmap = pd.concat(busmaps).reindex(n.buses.index)
-
-    else:
-        shapes = shapes.set_index(cluster_names)
-        points = gpd.points_from_xy(**buses[["x", "y"]], crs=GEO_CRS)
-        coords = gpd.GeoDataFrame(geometry=points, index=buses.index.rename("Index"))
-        busmap = gpd.sjoin(coords, shapes, how="left")[cluster_names].rename("busmap")
-
-        if busmap.isnull().any():
-            unassigned = coords[busmap.isnull()]
-            # Take a projection which properly handles distances for European areas.
-            unassigned_converted = unassigned.to_crs(DISTANCE_CRS)
-            shapes_converted = shapes.to_crs(DISTANCE_CRS)
-            for i, row in unassigned_converted.iterrows():
-                dists = shapes_converted.distance(row.geometry)
-                busmap.at[i] = dists.idxmin()
-
-    return sanitize_busmap(busmap)
-
-
-def copperplate_buses(n: pypsa.Network, copperplate_regions: list[list[str]]) -> None:
-    """
-    Copperplate buses that belong to the same group.
-
-    Based on the input pandas series, buses are grouped together into market zone by
-    replacing existing connections between the buses with a new connection of infinite capacity.
-
-    Parameters
-    ----------
-    n : pypsa.Network
-    copperplate_regions : list[list[str]]
-        List of groups of regions to copperplate
-    """
-    buses_to_regions_raw = {
-        bus: "_".join(region) for region in copperplate_regions for bus in region
-    }
-    n.buses["zone"] = n.buses.index.map(lambda bus: buses_to_regions_raw.get(bus, bus))
-    buses_to_regions = n.buses["zone"]
-    regions_to_buses = buses_to_regions.groupby(buses_to_regions).apply(
-        lambda x: set(x.index)
-    )
-
-    # Remove connections between buses in the same zone
-    for c in n.branch_components:
-        df = n.static(c)
-        bus0_zones = df.bus0.map(buses_to_regions).values
-        bus1_zones = df.bus1.map(buses_to_regions).values
-        to_remove = df.index[bus0_zones == bus1_zones]
-        if len(to_remove) > 0:
-            n.remove(c, to_remove)
-
-    # Add new lines with infinite capacity within each zone
-    for zone, buses in regions_to_buses.items():
-        if len(buses) > 1:
-            logging.info(
-                f"Copperplating together the following buses: {', '.join(buses)}"
-            )
-
-            # Create lines between first bus and all others
-            first_bus = list(buses)[0]
-            other_buses = list(buses)[1:]
-
-            for i, bus in enumerate(other_buses):
-                n.add(
-                    "Link",
-                    f"copper_{zone}_{i}",
-                    carrier="copper",
-                    bus0=first_bus,
-                    bus1=bus,
-                    p_nom=float("inf"),
-                    p_min_pu=-1,
-                    underwater_fraction=0.0,
-                    under_construction=0.0,
-                )
 
 
 def get_feature_data_for_hac(fn: str) -> pd.DataFrame:
@@ -266,7 +159,7 @@ def distribute_n_clusters_to_countries(
         .sum()
         .pipe(normed)
     )
-    L.index.name = "cluster"
+
     N = n.buses.groupby(["country", "sub_network"]).size()[L.index]
 
     assert n_clusters >= len(N) and n_clusters <= N.sum(), (
@@ -284,10 +177,10 @@ def distribute_n_clusters_to_countries(
             L[country] = weight / len(L[country])
 
         remainder = [
-            c not in focus_weights for c in L.index.get_level_values("country")
+            c not in focus_weights.keys() for c in L.index.get_level_values("country")
         ]
         L[remainder] = L.loc[remainder].pipe(normed) * (1 - total_focus)
-        L.index.name = "cluster"
+
         logger.warning("Using custom focus weights for determining number of clusters.")
 
     assert np.isclose(L.sum(), 1.0, rtol=1e-3), (
@@ -318,7 +211,7 @@ def busmap_for_n_clusters(
     cluster_weights: pd.Series,
     algorithm: str = "kmeans",
     features: pd.DataFrame | None = None,
-    **algorithm_kwds: Any,
+    **algorithm_kwds,
 ) -> pd.Series:
     if algorithm == "hac" and features is None:
         raise ValueError("For HAC clustering, features must be provided.")
@@ -329,7 +222,7 @@ def busmap_for_n_clusters(
         algorithm_kwds.setdefault("tol", 1e-6)
         algorithm_kwds.setdefault("random_state", 0)
 
-    def busmap_for_country(x: pd.DataFrame) -> pd.Series:
+    def busmap_for_country(x):
         prefix = x.name[0] + x.name[1] + " "
         logger.debug(
             f"Determining busmap for country {prefix[:-1]} "
@@ -348,7 +241,7 @@ def busmap_for_n_clusters(
                 n,
                 n_clusters_c[x.name],
                 buses_i=x.index,
-                feature=features.reindex(x.index, fill_value=0.0),  # type: ignore[union-attr]
+                feature=features.reindex(x.index, fill_value=0.0),
             )
         elif algorithm == "modularity":
             return prefix + busmap_by_greedy_modularity(
@@ -359,9 +252,9 @@ def busmap_for_n_clusters(
                 f"`algorithm` must be one of 'kmeans' or 'hac' or 'modularity'. Is {algorithm}."
             )
 
-    compat_kws = {"include_groups": False} if PD_GE_2_2 else {}
+    compat_kws = dict(include_groups=False) if PD_GE_2_2 else {}
 
-    return sanitize_busmap(
+    return (
         n.buses.groupby(["country", "sub_network"], group_keys=False)
         .apply(busmap_for_country, **compat_kws)
         .squeeze()
@@ -375,11 +268,11 @@ def clustering_for_n_clusters(
     aggregation_strategies: dict | None = None,
 ) -> pypsa.clustering.spatial.Clustering:
     if aggregation_strategies is None:
-        aggregation_strategies = {}
+        aggregation_strategies = dict()
 
-    line_strategies = dict(aggregation_strategies.get("lines", {}))
+    line_strategies = aggregation_strategies.get("lines", dict())
 
-    bus_strategies = dict(aggregation_strategies.get("buses", {}))
+    bus_strategies = aggregation_strategies.get("buses", dict())
     bus_strategies.setdefault("substation_lv", lambda x: bool(x.sum()))
     bus_strategies.setdefault("substation_off", lambda x: bool(x.sum()))
 
@@ -388,78 +281,28 @@ def clustering_for_n_clusters(
         busmap,
         bus_strategies=bus_strategies,
         line_strategies=line_strategies,
-        custom_line_groupers=["build_year", "v_nom"],
+        custom_line_groupers=["build_year"],
     )
 
     return clustering
-
-
-def apply_carrier_mixing_policy(
-    n: pypsa.Network, busmap: pd.Series, allow_ac_dc_mixing_in_bus_clusters: bool
-) -> pd.Series:
-    """
-    Handle AC/DC buses before clustering.
-
-    If ``allow_ac_dc_mixing_in_bus_clusters`` is True, mixed AC/DC clusters are
-    kept as-is. If it is False, buses in mixed clusters are split by appending
-    the carrier directly to the cluster label, for example ``clusterAC`` and
-    ``clusterDC``.
-
-    Parameters
-    ----------
-    n : pypsa.Network
-        Network providing bus carrier information.
-    busmap : pandas.Series
-        Mapping from bus name to cluster label.
-    allow_ac_dc_mixing_in_bus_clusters : bool
-        Whether mixed AC/DC clusters are allowed.
-
-    Returns
-    -------
-    pandas.Series
-        Busmap, possibly with carrier suffixes added.
-    """
-    busmap = busmap.astype(str)
-    carrier_by_bus = n.buses.carrier.reindex(busmap.index).astype(str)
-
-    mixed_clusters = carrier_by_bus.groupby(busmap).nunique().loc[lambda s: s > 1].index
-
-    if allow_ac_dc_mixing_in_bus_clusters:
-        if len(mixed_clusters):
-            logger.warning(
-                "`allow_ac_dc_mixing_in_bus_clusters` is enabled. Coercing bus carrier to AC in %s mixed clusters.",
-                len(mixed_clusters),
-            )
-            mixed_bus_i = busmap.index[busmap.isin(mixed_clusters)]
-            n.buses.loc[mixed_bus_i, "carrier"] = "AC"
-        return busmap
-
-    if len(mixed_clusters):
-        logger.info(
-            "Splitting %s mixed AC/DC clusters by carrier before aggregation.",
-            len(mixed_clusters),
-        )
-    return busmap.str.cat(carrier_by_bus, sep="")
 
 
 def cluster_regions(
     busmaps: tuple | list, regions: gpd.GeoDataFrame, with_country: bool = False
 ) -> gpd.GeoDataFrame:
     """
-    Cluster regions based on busmaps.
+    Cluster regions based on busmaps and save the results to a file and to the
+    network.
 
     Parameters
     ----------
-    busmaps : list
-        A list of busmaps used for clustering.
-    regions : gpd.GeoDataFrame
-        The regions to cluster.
-    with_country : bool
-        Whether to keep country column.
+        - busmaps (list) : A list of busmaps used for clustering.
+        - regions (gpd.GeoDataFrame) : The regions to cluster.
+        - with_country (bool) : Whether to keep country column.
 
     Returns
     -------
-    gpd.GeoDataFrame: The clustered regions.
+        None
     """
     busmap = reduce(lambda x, y: x.map(y), busmaps[1:], busmaps[0])
     columns = ["name", "country", "geometry"] if with_country else ["name", "geometry"]
@@ -472,29 +315,25 @@ def cluster_regions(
 def busmap_for_admin_regions(
     n: pypsa.Network,
     admin_shapes: str,
-    countries: list[str],
-    admin_levels: dict,
+    params: dict,
 ) -> pd.Series:
     """
     Create a busmap based on administrative regions using the NUTS3 shapefile.
 
     Parameters
     ----------
-    n : pypsa.Network
-        The network to cluster.
-    admin_shapes : str
-        The path to the administrative regions.
-    countries : list[str]
-        The countries of the network.
-    admin_levels : dict
-        The administrative clustering levels, globally and per country.
+        - n (pypsa.Network) : The network to cluster.
+        - admin_shapes (str) : The path to the administrative regions.
+        - params (dict) : The parameters for clustering.
 
     Returns
     -------
         busmap (pd.Series): Busmap mapping each bus to an administrative region.
     """
+    countries = params.countries
     admin_regions = gpd.read_file(admin_shapes)
 
+    admin_levels = params.administrative
     level = admin_levels.get("level", 0)
     logger.info(f"Clustering at administrative level {level}.")
 
@@ -511,9 +350,7 @@ def busmap_for_admin_regions(
         )
 
     country_level = {
-        k: v
-        for k, v in {**admin_levels, **admin_levels["countries"]}.items()
-        if k in countries
+        k: v for k, v in admin_levels.items() if (k != "level") and (k in countries)
     }
     if country_level:
         country_level_list = "\n".join(
@@ -536,9 +373,9 @@ def busmap_for_admin_regions(
             buses_subset.to_crs(epsg=3857),
             admin_regions.loc[admin_regions["country"] == country].to_crs(epsg=3857),
             how="left",
-        )["admin"].astype(str)
+        )["admin"]
 
-    return sanitize_busmap(buses["busmap"])
+    return buses["busmap"]
 
 
 def keep_largest_polygon(geometry: MultiPolygon) -> Polygon:
@@ -547,8 +384,7 @@ def keep_largest_polygon(geometry: MultiPolygon) -> Polygon:
 
     Parameters
     ----------
-    geometry : MultiPolygon
-        The MultiPolygon to check.
+        geometry (MultiPolygon) : The MultiPolygon to check.
 
     Returns
     -------
@@ -578,18 +414,12 @@ def update_bus_coordinates(
 
     Parameters
     ----------
-    n : pypsa.Network
-        The original network.
-    busmap : pd.Series
-        The busmap mapping each bus to an administrative region.
-    admin_shapes : str
-        The path to the administrative regions.
-    geo_crs : str
-        The geographic coordinate reference system.
-    distance_crs : str
-        The distance coordinate reference system.
-    tol : float
-        The tolerance in meters for the PoI calculation.
+        - n (pypsa.Network) : The original network.
+        - busmap (pd.Series) : The busmap mapping each bus to an administrative region.
+        - admin_shapes (str) : The path to the administrative regions.
+        - geo_crs (str) : The geographic coordinate reference system.
+        - distance_crs (str) : The distance coordinate reference system.
+        - tol (float) : The tolerance in meters for the PoI calculation.
 
     Returns
     -------
@@ -613,25 +443,10 @@ def update_bus_coordinates(
     admin_regions["y"] = admin_regions["poi"].y
 
     busmap_df = pd.DataFrame(busmap)
-
-    # Determine admin for each bus via spatial join of bus coordinates
-    # to the administrative polygons
-    buses_gdf = gpd.GeoDataFrame(
-        n.buses[["x", "y"]].copy(),
-        geometry=gpd.points_from_xy(n.buses["x"], n.buses["y"]),
-        crs=geo_crs,
-    )
-
-    # Find nearest admin region for each bus
-    admin_geo = admin_regions.copy()
-    admin_geo["admin_id"] = admin_geo.index
-    joined = gpd.sjoin_nearest(buses_gdf, admin_geo, how="left")
-    busmap_df["admin"] = joined["admin_id"].astype(str).reindex(busmap_df.index)
-
     busmap_df = pd.merge(
         busmap_df,
         admin_regions[["x", "y"]],
-        left_on="admin",
+        left_on="busmap",
         right_index=True,
         how="left",
     )
@@ -645,14 +460,13 @@ if __name__ == "__main__":
     if "snakemake" not in globals():
         from scripts._helpers import mock_snakemake
 
-        snakemake = mock_snakemake("cluster_network")
+        snakemake = mock_snakemake("cluster_network", clusters=60)
     configure_logging(snakemake)
     set_scenario_config(snakemake)
-    warnings.filterwarnings(action="ignore", category=UserWarning)
 
     params = snakemake.params
     mode = params.mode
-    solver_name = params.solver_name
+    solver_name = snakemake.config["solving"]["solver"]["name"]
 
     n = pypsa.Network(snakemake.input.network)
     buses_prev, lines_prev, links_prev = len(n.buses), len(n.lines), len(n.links)
@@ -664,22 +478,26 @@ if __name__ == "__main__":
         .reindex(n.buses.index, fill_value=0.0)
     )
 
-    if params.n_clusters == "all":
-        # Fast-path if no clustering is necessary; downstream scripts expect
-        # bus names to start with the country code
-        names = n.buses.index.to_series()
-        prefixed = names.str.match(r"[A-Z]{2}")
-        busmap = sanitize_busmap(names.where(prefixed, n.buses.country + " " + names))
-        n.rename_component_names("Bus", **busmap)
+    if snakemake.wildcards.clusters == "all":
+        n_clusters = len(n.buses)
+    elif mode == "administrative":
+        n_clusters = np.nan
+    else:
+        n_clusters = int(snakemake.wildcards.clusters)
+
+    if n_clusters == len(n.buses):
+        # Fast-path if no clustering is necessary
+        busmap = n.buses.index.to_series()
         linemap = n.lines.index.to_series()
         clustering = pypsa.clustering.spatial.Clustering(n, busmap, linemap)
     else:
+        Nyears = n.snapshot_weightings.objective.sum() / 8760
+
         if mode == "administrative":
             busmap = busmap_for_admin_regions(
                 n,
                 snakemake.input.admin_shapes,
-                params.countries,
-                params.administrative,
+                params,
             )
             # Update x, y coordinates, ensuring that bus locations are inside the administrative region
             update_bus_coordinates(
@@ -687,27 +505,15 @@ if __name__ == "__main__":
                 busmap,
                 snakemake.input.admin_shapes,
             )
-        elif mode == "custom_busshapes":
-            n.determine_network_topology()
-            custom_shapes = gpd.read_file(snakemake.input.custom_busshapes)
-            custom_busmap = busmap_from_shapes(
-                n,
-                custom_shapes,
-            )
-            logger.info(
-                f"Imported custom shapes from {snakemake.input.custom_busshapes}"
-            )
 
-            busmap = sanitize_busmap(custom_busmap)
         elif mode == "custom_busmap":
             custom_busmap = pd.read_csv(
                 snakemake.input.custom_busmap, index_col=0
             ).squeeze()
             custom_busmap.index = custom_busmap.index.astype(str)
             logger.info(f"Imported custom busmap from {snakemake.input.custom_busmap}")
-            busmap = sanitize_busmap(custom_busmap)
+            busmap = custom_busmap
         else:
-            n_clusters = params.n_clusters
             algorithm = params.cluster_network["algorithm"]
             features = None
             if algorithm == "hac":
@@ -732,14 +538,6 @@ if __name__ == "__main__":
                 features=features,
             )
 
-        allow_ac_dc_mixing_in_bus_clusters = params.cluster_network[
-            "allow_ac_dc_mixing_in_bus_clusters"
-        ]
-
-        busmap = apply_carrier_mixing_policy(
-            n, busmap, allow_ac_dc_mixing_in_bus_clusters
-        )
-
         clustering = clustering_for_n_clusters(
             n,
             busmap,
@@ -747,25 +545,154 @@ if __name__ == "__main__":
         )
 
     nc = clustering.n
-    cluster_busmap = sanitize_busmap(clustering.busmap)
 
-    if snakemake.params.copperplate_regions:
-        copperplate_buses(nc, snakemake.params.copperplate_regions)
+    for attr in ["busmap", "linemap"]:
+        getattr(clustering, attr).to_csv(snakemake.output[attr])
 
-    cluster_busmap.to_csv(snakemake.output.busmap)
-    clustering.linemap.to_csv(snakemake.output.linemap)
 
-    # nc.shapes = n.shapes.copy()
-    for which in ["onshore_regions", "offshore_regions"]:
+    for which in ["regions_onshore", "regions_offshore"]:
         regions = gpd.read_file(snakemake.input[which])
-        clustered_regions = cluster_regions((cluster_busmap,), regions)
+        clustered_regions = cluster_regions((clustering.busmap,), regions)
         clustered_regions.to_file(snakemake.output[which])
-        # append_bus_shapes(nc, clustered_regions, type=which.split("_")[1])
+    
 
-    nc.buses["location"] = nc.buses.index
-    nc.buses["unit"] = "MWh_el"
+    #Edit for RTE 2050: Adding interconnections
+    import geopandas as gpd
 
-    nc.meta["snakemake_config"] = dict(snakemake.config)
+    nuts1 = gpd.read_file(snakemake.input.nuts1_regions)
+    if "CNTR_CODE" in nuts1.columns:
+        nuts1 = nuts1[nuts1["CNTR_CODE"] == "FR"]
+
+    gdf_buses = gpd.GeoDataFrame(
+        nc.buses.copy(),
+        geometry=gpd.points_from_xy(nc.buses["x"], nc.buses["y"]),
+        crs="EPSG:4326"
+    )
+
+    gdf_buses = gpd.sjoin(gdf_buses, nuts1[["geometry", "NUTS_ID"]], how="left", predicate="intersects")
+    nc.buses["nuts1"] = gdf_buses["NUTS_ID"]
+
+
+    new_nodes = {
+    "DE": (9.546893, 49.299286, "DE"),
+    "IT": (8.839935, 45.114930, "IT"),
+    "ES": (-1.797666, 40.772670, "ES"),
+    "BE": (5.828408, 51.755580, "BE"),
+    "GB": (-1.059400, 51.412301, "GB"),
+    "CH": (7.081395, 46.595944, "CH"),
+    "IE": (-9.518025, 51.844988, "IE"),    
+    }
+    
+    nc.buses["exclude_from_renewables"] = False
+
+    for bus, (x, y, cntr) in new_nodes.items():
+        nc.add("Bus",
+            bus,
+            x=x,
+            y=y,
+            carrier="AC",
+            country=cntr,
+        )
+        nc.buses.loc[bus, "exclude_from_renewables"] = True
+
+    #cross-border interconnectors
+    import math
+    
+    power_per_link = {
+        "DE": 2125,
+        "BE":  335,
+        "ES": 2550,
+        "GB": 2200,
+        "CH": 1650,
+        "IT": 1035,
+        "IE": 1400,
+    }
+
+    link_counts = {
+        "DE": 5,
+        "BE": 6,
+        "ES": 4,
+        "GB": 4,
+        "CH": 2,
+        "IT": 3,
+        "IE": 1,
+    }
+
+    FR_BUS = nc.buses.loc[nc.buses.country == "FR"].index[0]
+
+
+#create one link per country
+
+    for c, base_cap in power_per_link.items():
+        if c == FR_BUS:
+            continue                      # skip France itself
+
+        cap = base_cap * link_counts[c]   # MW
+        name = f"{c}-{FR_BUS}_link"
+
+        if name in nc.links.index:
+            continue                      # already present
+
+        nc.add(
+            "Link",
+            name,
+            bus0=c,
+            bus1=FR_BUS,
+            p_nom=cap,
+            p_nom_extendable=False,
+            p_min=-cap,
+            p_max_pu=1.0,
+            p_min_pu=-1.0,
+            efficiency=1.0,
+            carrier="cross-border"
+        )
+
+    #Country level import-export time-series
+
+    exchange_ts = pd.read_csv(
+        snakemake.input.exchange,
+        index_col=0,
+        parse_dates=True
+    )
+
+    #Update timezone info
+    exchange_ts.index = exchange_ts.index.tz_localize(None)
+    nc.set_snapshots(exchange_ts.index)
+
+    for country in exchange_ts.columns:
+
+        #Timestamps are from the perspective of the other countries: when the value is positive, they are importing.
+        series     = exchange_ts[country]
+        load_series = series.clip(lower=0.0)  
+        gen_series  = (-series).clip(lower=0.0)
+
+        #Generator capacity
+        p_nom_export = float(gen_series.max())
+
+        #Export generator
+        nc.add(
+            "Generator",
+            name=f"{country}_export",
+            bus=country,
+            p_nom=p_nom_export,
+            p_set=gen_series,
+            carrier="imports",
+        )
+
+        #Import load
+        nc.add(
+            "Load",
+            name=f"{country}_import",
+            bus=country,
+            p_set=load_series
+        )
+
+    # any existing “exclude_from_renewables” column can be cast to int if needed
+    if "exclude_from_renewables" in nc.buses.columns:
+        nc.buses["exclude_from_renewables"] = nc.buses["exclude_from_renewables"].astype(int)
+
+    
+    nc.meta = dict(snakemake.config, **dict(wildcards=dict(snakemake.wildcards)))
     nc.export_to_netcdf(snakemake.output.network)
 
     logger.info(

@@ -3,28 +3,49 @@
 # SPDX-License-Identifier: MIT
 
 """
-Add electricity components to the clustered network: load, existing conventional and hydro power plants, renewable generators and extendable storage.
+Adds existing electrical generators, hydro-electric plants as well as
+greenfield and battery and hydrogen storage to the clustered network.
 
-Load time series are attached from the clustered electricity demand. Power
-plants from [build_powerplants][] are aggregated per bus and carrier
-(optionally by efficiency class) and attached as conventional generators with
-fuel costs, efficiencies and emissions from the cost assumptions; hydro plants
-become run-of-river generators, reservoir and pumped hydro storage units with
-inflow from [build_hydro_profile][]. Wind and solar generators are added with
-the profiles from [build_renewable_profiles][] and zero existing capacity,
-unless existing capacities are estimated from IRENASTAT or powerplantmatching.
-Transmission costs of lines and links are set from the cost assumptions.
-Carriers in `electricity.extendable_carriers` are added with zero initial
-capacity. Storage is either a `StorageUnit` whose energy-to-power ratio is
-fixed by `electricity.max_hours` (one investment variable) or a `Store` on an
-extra bus with separate charging and discharging links (three investment
-variables). In sector-coupled models, conventional power plants with fuels
-tracked by the sector model and hydrogen storage are skipped, because
-[prepare_sector_network][] adds them itself.
+Description
+-----------
 
-!!! note "Called from compose_network"
-    This module has no Snakemake rule of its own. Its `main` function is
-    called by [compose_network][].
+The rule :mod:`add_electricity` ties all the different data inputs from the
+preceding rules together into a detailed PyPSA network that is stored in
+``networks/base_s_{clusters}_elec.nc``. It includes:
+
+- today's transmission topology and transfer capacities (optionally including
+  lines which are under construction according to the config settings ``lines:
+  under_construction`` and ``links: under_construction``),
+- today's thermal and hydro power generation capacities (for the technologies
+  listed in the config setting ``electricity: conventional_carriers``), and
+- today's load time-series (upsampled in a top-down approach according to
+  population and gross domestic product)
+
+It further adds extendable ``generators`` with **zero** capacity for
+
+- photovoltaic, onshore and AC- as well as DC-connected offshore wind
+  installations with today's locational, hourly wind and solar capacity factors
+  (but **no** current capacities),
+- additional open- and combined-cycle gas turbines (if ``OCGT`` and/or ``CCGT``
+  is listed in the config setting ``electricity: extendable_carriers``)
+
+Furthermore, it attaches additional extendable components to the clustered
+network with **zero** initial capacity:
+
+- ``StorageUnits`` of carrier 'H2' and/or 'battery'. If this option is chosen,
+  every bus is given an extendable ``StorageUnit`` of the corresponding carrier.
+  The energy and power capacities are linked through a parameter that specifies
+  the energy capacity as maximum hours at full dispatch power and is configured
+  in ``electricity: max_hours:``. This linkage leads to one investment variable
+  per storage unit. The default ``max_hours`` lead to long-term hydrogen and
+  short-term battery storage units.
+
+- ``Stores`` of carrier 'H2' and/or 'battery' in combination with ``Links``. If
+  this option is chosen, the script adds extra buses with corresponding carrier
+  where energy ``Stores`` are attached and which are connected to the
+  corresponding power buses via two links, one each for charging and
+  discharging. This leads to three investment variables for the energy capacity,
+  charging and discharging capacity of the storage unit.
 """
 
 import logging
@@ -39,75 +60,17 @@ import pypsa
 import xarray as xr
 from pypsa.clustering.spatial import DEFAULT_ONE_PORT_STRATEGIES, normed_or_uniform
 
-from scripts._helpers import (
+from _helpers import (
+    configure_logging,
+    get_snapshots,
     rename_techs,
+    set_scenario_config,
     update_p_nom_max,
 )
 
-pypsa.options.params.add.return_names = True
 
-SECTOR_CARRIERS = {
-    "OCGT",
-    "CCGT",
-    "oil",
-    "coal",
-    "lignite",
-    "biomass",
-    "waste",
-    "H2",
-}
 
-STORE_LOOKUP: dict[str, dict[str, str | float]] = {
-    "battery": {
-        "store": "battery storage",
-        "bicharger": "battery inverter",
-        "roundtrip_correction": 0.5,
-    },
-    "home battery": {
-        "store": "home battery storage",
-        "bicharger": "home battery inverter",
-        "roundtrip_correction": 0.5,
-    },
-    "li-ion": {
-        "store": "battery storage",
-        "bicharger": "battery inverter",
-        "roundtrip_correction": 0.5,
-    },
-    "lfp": {
-        "store": "Lithium-Ion-LFP-store",
-        "bicharger": "Lithium-Ion-LFP-bicharger",
-    },
-    "vanadium": {
-        "store": "Vanadium-Redox-Flow-store",
-        "bicharger": "Vanadium-Redox-Flow-bicharger",
-    },
-    "lair": {
-        "store": "Liquid-Air-store",
-        "charger": "Liquid-Air-charger",
-        "discharger": "Liquid-Air-discharger",
-    },
-    "pair": {
-        "store": "Compressed-Air-Adiabatic-store",
-        "bicharger": "Compressed-Air-Adiabatic-bicharger",
-    },
-    "iron-air": {
-        "store": "iron-air battery",
-        "charger": "iron-air battery charge",
-        "discharger": "iron-air battery discharge",
-        # duration and EUR/kWh are quoted on dispatched, not stored, energy
-        "energy_basis": "dispatched",
-    },
-    "H2": {
-        "store": "hydrogen storage underground",
-        "charger": "electrolysis",
-        "discharger": "fuel cell",
-    },
-    "H2 tank": {
-        "store": "hydrogen storage tank type 1 including compressor",
-        "charger": "electrolysis",
-        "discharger": "fuel cell",
-    },
-}
+idx = pd.IndexSlice
 
 logger = logging.getLogger(__name__)
 
@@ -133,7 +96,41 @@ def flatten(t: Iterable[Any]) -> str:
     return " ".join(map(str, t))
 
 
-def add_missing_carriers(n: pypsa.Network, carriers: Iterable[str]) -> None:
+def calculate_annuity(n: float, r: float | pd.Series) -> float | pd.Series:
+    """
+    Calculate the annuity factor for an asset with lifetime n years and discount rate r.
+
+    The annuity factor is used to calculate the annual payment required to pay off a loan
+    over n years at interest rate r. For example, annuity(20, 0.05) * 20 = 1.6.
+
+    Parameters
+    ----------
+    n : float
+        Lifetime of the asset in years
+    r : float | pd.Series
+        Discount rate (interest rate). Can be a single float or a pandas Series of rates.
+
+    Returns
+    -------
+    float | pd.Series
+        Annuity factor. Returns a float if r is float, or pd.Series if r is pd.Series.
+
+    Examples
+    --------
+    >>> calculate_annuity(20, 0.05)
+    0.08024258718774728
+    """
+    if isinstance(r, pd.Series):
+        return pd.Series(1 / n, index=r.index).where(
+            r == 0, r / (1.0 - 1.0 / (1.0 + r) ** n)
+        )
+    elif r > 0:
+        return r / (1.0 - 1.0 / (1.0 + r) ** n)
+    else:
+        return 1 / n
+
+
+def add_missing_carriers(n, carriers):
     """
     Function to add missing carriers to the network without raising errors.
     """
@@ -142,7 +139,7 @@ def add_missing_carriers(n: pypsa.Network, carriers: Iterable[str]) -> None:
         n.add("Carrier", missing_carriers)
 
 
-def sanitize_carriers(n: pypsa.Network, nice_names: dict, tech_colors: dict) -> None:
+def sanitize_carriers(n, config):
     """
     Sanitize the carrier information in a PyPSA Network object.
 
@@ -154,10 +151,9 @@ def sanitize_carriers(n: pypsa.Network, nice_names: dict, tech_colors: dict) -> 
     ----------
     n : pypsa.Network
         A PyPSA Network object that represents an electrical power system.
-    nice_names : dict
-        Display names of carriers.
-    tech_colors : dict
-        Colors of carriers.
+    config : dict
+        A dictionary containing configuration information, specifically the
+        "plotting" key with "nice_names" and "tech_colors" keys for carriers.
 
     Returns
     -------
@@ -170,16 +166,21 @@ def sanitize_carriers(n: pypsa.Network, nice_names: dict, tech_colors: dict) -> 
     Raises a warning if any carrier's "tech_colors" are not defined in the config dictionary.
     """
 
-    for c in n.components:
-        if "carrier" in c.static:
-            add_missing_carriers(n, c.static.carrier)
+    for c in n.iterate_components():
+        if "carrier" in c.df:
+            add_missing_carriers(n, c.df.carrier)
 
     carrier_i = n.carriers.index
-    nice_names = pd.Series(nice_names).reindex(carrier_i).fillna(carrier_i.to_series())
+    nice_names = (
+        pd.Series(config["plotting"]["nice_names"])
+        .reindex(carrier_i)
+        .fillna(carrier_i.to_series())
+    )
     n.carriers["nice_name"] = n.carriers.nice_name.where(
         n.carriers.nice_name != "", nice_names
     )
 
+    tech_colors = config["plotting"]["tech_colors"]
     colors = pd.Series(tech_colors).reindex(carrier_i)
     # try to fill missing colors with tech_colors after renaming
     missing_colors_i = colors[colors.isna()].index
@@ -190,7 +191,7 @@ def sanitize_carriers(n: pypsa.Network, nice_names: dict, tech_colors: dict) -> 
     n.carriers["color"] = n.carriers.color.where(n.carriers.color != "", colors)
 
 
-def sanitize_locations(n: pypsa.Network) -> None:
+def sanitize_locations(n):
     if "location" in n.buses.columns:
         n.buses["x"] = n.buses.x.where(n.buses.x != 0, n.buses.location.map(n.buses.x))
         n.buses["y"] = n.buses.y.where(n.buses.y != 0, n.buses.location.map(n.buses.y))
@@ -200,36 +201,7 @@ def sanitize_locations(n: pypsa.Network) -> None:
         )
 
 
-def estimate_efficiency(df: pd.DataFrame, config: dict) -> pd.Series:
-    """
-    Estimate power plant efficiencies from carrier and build year.
-
-    Parameters
-    ----------
-    df : pd.DataFrame
-        Power plants with columns `carrier`, `datein` and `dateretrofit`.
-    config : dict
-        Settings of `conventional: estimate_efficiencies`.
-
-    Returns
-    -------
-    pd.Series
-        Estimated efficiencies, NaN where carrier parameters or build year are missing.
-    """
-    p = pd.DataFrame(config["parameters"]).T.reindex(df.carrier).set_index(df.index)
-    year = df.dateretrofit.combine_first(df.datein)
-
-    eta = (p.efficiency + p.slope * (year - p.year)).clip(
-        lower=p.efficiency, upper=p["max"]
-    )
-
-    age = config["reference_year"] - year - config["degradation_start"]
-    return eta * (1 - age.clip(lower=0) * config["degradation_rate"])
-
-
-def add_co2_emissions(
-    n: pypsa.Network, costs: pd.DataFrame, carriers: list[str]
-) -> None:
+def add_co2_emissions(n, costs, carriers):
     """
     Add CO2 emissions to the network's carriers attribute.
     """
@@ -239,13 +211,114 @@ def add_co2_emissions(
     ].values
 
 
+def load_costs(
+    cost_file: str, config: dict, max_hours: dict = None, nyears: float = 1.0
+) -> pd.DataFrame:
+    """
+    Load cost data from CSV and prepare it.
+
+    Parameters
+    ----------
+    cost_file : str
+        Path to the CSV file containing cost data
+    config : dict
+        Dictionary containing cost-related configuration parameters
+    max_hours : dict, optional
+        Dictionary specifying maximum hours for storage technologies
+    nyears : float, optional
+        Number of years for investment, by default 1.0
+
+    Returns
+    -------
+    costs : pd.DataFrame
+        DataFrame containing the processed cost data
+    """
+    # Copy marginal_cost and capital_cost for backward compatibility
+    for key in ("marginal_cost", "capital_cost"):
+        if key in config:
+            config["overwrites"][key] = config[key]
+
+    # set all asset costs and other parameters
+    costs = pd.read_csv(cost_file, index_col=[0, 1]).sort_index()
+
+    # correct units to MW and EUR
+    costs.loc[costs.unit.str.contains("/kW"), "value"] *= 1e3
+    costs.loc[costs.unit.str.contains("/GW"), "value"] /= 1e3
+
+    costs.unit = costs.unit.str.replace("/kW", "/MW")
+    costs.unit = costs.unit.str.replace("/GW", "/MW")
+
+    # min_count=1 is important to generate NaNs which are then filled by fillna
+    costs = costs.value.unstack(level=1).groupby("technology").sum(min_count=1)
+    costs = costs.fillna(config["fill_values"])
+
+    # Process overwrites for various attributes
+    for attr in ("investment", "lifetime", "FOM", "VOM", "efficiency", "fuel"):
+        overwrites = config["overwrites"].get(attr)
+        if overwrites is not None:
+            overwrites = pd.Series(overwrites)
+            costs.loc[overwrites.index, attr] = overwrites
+            logger.info(f"Overwriting {attr} with:\n{overwrites}")
+
+    annuity_factor = calculate_annuity(costs["lifetime"], costs["discount rate"])
+    annuity_factor_fom = annuity_factor + costs["FOM"] / 100.0
+    costs["capital_cost"] = annuity_factor_fom * costs["investment"] * nyears
+
+    costs.at["OCGT", "fuel"] = costs.at["gas", "fuel"]
+    costs.at["CCGT", "fuel"] = costs.at["gas", "fuel"]
+
+    costs["marginal_cost"] = costs["VOM"] + costs["fuel"] / costs["efficiency"]
+
+    costs.at["OCGT", "CO2 intensity"] = costs.at["gas", "CO2 intensity"]
+    costs.at["CCGT", "CO2 intensity"] = costs.at["gas", "CO2 intensity"]
+
+    costs.at["solar", "capital_cost"] = costs.at["solar-utility", "capital_cost"]
+    costs = costs.rename({"solar-utility single-axis tracking": "solar-hsat"})
+
+    # Calculate storage costs if max_hours is provided
+    if max_hours is not None:
+
+        def costs_for_storage(store, link1, link2=None, max_hours=1.0):
+            capital_cost = link1["capital_cost"] + max_hours * store["capital_cost"]
+            if link2 is not None:
+                capital_cost += link2["capital_cost"]
+            return pd.Series(
+                {
+                    "capital_cost": capital_cost,
+                    "marginal_cost": 0.0,
+                    "CO2 intensity": 0.0,
+                }
+            )
+
+        costs.loc["battery"] = costs_for_storage(
+            costs.loc["battery storage"],
+            costs.loc["battery inverter"],
+            max_hours=max_hours["battery"],
+        )
+        costs.loc["H2"] = costs_for_storage(
+            costs.loc["hydrogen storage underground"],
+            costs.loc["fuel cell"],
+            costs.loc["electrolysis"],
+            max_hours=max_hours["H2"],
+        )
+
+    for attr in ("marginal_cost", "capital_cost"):
+        overwrites = config["overwrites"].get(attr)
+        if overwrites is not None:
+            overwrites = pd.Series(overwrites)
+            idx = overwrites.index.intersection(costs.index)
+            costs.loc[idx, attr] = overwrites.loc[idx]
+            logger.info(f"Overwriting {attr} with:\n{overwrites}")
+
+    return costs
+
+
 def load_and_aggregate_powerplants(
     ppl_fn: str,
     costs: pd.DataFrame,
-    consider_efficiency_classes: bool | list[float] = False,
+    consider_efficiency_classes: bool = False,
     aggregation_strategies: dict = None,
     exclude_carriers: list = None,
-    estimate_efficiencies: dict | None = None,
 ) -> pd.DataFrame:
     if not aggregation_strategies:
         aggregation_strategies = {}
@@ -259,6 +332,7 @@ def load_and_aggregate_powerplants(
         "bioenergy": "biomass",
         "ccgt, thermal": "CCGT",
         "hard coal": "coal",
+        
     }
     tech_dict = {
         "Run-Of-River": "ror",
@@ -289,12 +363,7 @@ def load_and_aggregate_powerplants(
     ]
     ppl = ppl.join(costs[cost_columns], on="carrier", rsuffix="_r")
 
-    efficiency = ppl.efficiency
-    if estimate_efficiencies and estimate_efficiencies["enable"]:
-        efficiency = efficiency.combine_first(
-            estimate_efficiency(ppl, estimate_efficiencies)
-        )
-    ppl["efficiency"] = efficiency.combine_first(ppl.efficiency_r)
+    ppl["efficiency"] = ppl.efficiency.combine_first(ppl.efficiency_r)
     ppl["lifetime"] = (ppl.dateout - ppl.datein).fillna(np.inf)
     ppl["build_year"] = ppl.datein.fillna(0).astype(int)
     ppl["marginal_cost"] = (
@@ -312,21 +381,15 @@ def load_and_aggregate_powerplants(
     df = ppl[to_aggregate].copy()
 
     if consider_efficiency_classes:
-        quantiles = (
-            [0.1, 0.9]
-            if consider_efficiency_classes is True
-            else consider_efficiency_classes
-        )
         for c in df.carrier.unique():
             df_c = df.query("carrier == @c")
-            thresholds = df_c.efficiency.quantile(quantiles).tolist()
-            if thresholds[0] < thresholds[-1]:
-                unique_thresholds, indices = np.unique(thresholds, return_index=True)
-                labels = ["Q0"] + [
-                    f"Q{int(quantiles[i] * 100)}" for i in sorted(indices)
-                ]
-                bins = [0.0] + unique_thresholds.tolist() + [1.0]
-                suffix = pd.cut(df_c.efficiency, bins=bins, labels=labels).astype(str)
+            low = df_c.efficiency.quantile(0.10)
+            high = df_c.efficiency.quantile(0.90)
+            if low < high:
+                labels = ["low", "medium", "high"]
+                suffix = pd.cut(
+                    df_c.efficiency, bins=[0, low, high, 1], labels=labels
+                ).astype(str)
                 df.update({"carrier": df_c.carrier + " " + suffix + " efficiency"})
 
     grouper = ["bus", "carrier"]
@@ -340,54 +403,77 @@ def load_and_aggregate_powerplants(
     aggregated = df.groupby(grouper, as_index=False).agg(strategies)
     aggregated.index = aggregated.bus + " " + aggregated.carrier
     aggregated.build_year = aggregated.build_year.astype(int)
-    aggregated.carrier = aggregated.carrier.str.replace(
-        r" Q\d+ efficiency", "", regex=True
-    )
 
-    disaggregated = ppl[~to_aggregate].copy()
+    disaggregated = ppl[~to_aggregate][aggregated.columns].copy()
     disaggregated.index = (
         disaggregated.bus
         + " "
         + disaggregated.carrier
         + " "
         + disaggregated.index.astype(str)
-        + " "
-        + disaggregated.name
     )
-    disaggregated = disaggregated[aggregated.columns]
 
     return pd.concat([aggregated, disaggregated])
 
 
+import pandas as pd
+import xarray as xr
+import pypsa
+import logging
+
+logger = logging.getLogger(__name__)
+
+import pandas as pd
+import xarray as xr
+import pypsa
+import logging
+
+logger = logging.getLogger(__name__)
+
 def attach_load(
     n: pypsa.Network,
     load_fn: str,
+    busmap_fn: str,
     scaling: float = 1.0,
 ) -> None:
     """
-    Attach clustered load data to the network.
+    Attach load data to the network.
 
     Parameters
     ----------
     n : pypsa.Network
         The PyPSA network to attach the load data to.
     load_fn : str
-        Path to the clustered load data file.
+        Path to the load data file.
+    busmap_fn : str
+        Path to the busmap file.
     scaling : float, optional
         Scaling factor for the load data, by default 1.0.
     """
     load = (
         xr.open_dataarray(load_fn)
-        .to_dataframe()
-        .squeeze(axis=1)
-        .unstack(level="time")
-        .T
+          .to_dataframe()
+          .squeeze(axis=1)
+          .unstack(level="time")
     )
+
+    # apply clustering busmap
+    busmap = pd.read_csv(busmap_fn, dtype=str).set_index("Bus").squeeze()
+    load = load.groupby(busmap).sum().T
 
     logger.info(f"Load data scaled by factor {scaling}.")
     load *= scaling
+    
+    #Edit for RTE 2050: Alignment to snapshots
+    load.index = pd.to_datetime(load.index)
+    #Drop timezones
+    if isinstance(load.index, pd.DatetimeIndex) and load.index.tz is not None:
+        load.index = load.index.tz_convert("UTC").tz_localize(None)
+    #Reindex on exactly n snapshots
+    load = load.reindex(index=n.snapshots).fillna(0)
 
-    n.add("Load", load.columns, bus=load.columns, p_set=load, carrier="electricity")
+    n.add("Load", load.columns, bus=load.columns, p_set=load)  # carrier="electricity"
+
 
 
 def set_transmission_costs(
@@ -479,8 +565,11 @@ def attach_wind_and_solar(
             continue
 
         landfall_length = landfall_lengths.get(car, 0.0)
+        
+        fr_buses = set(n.buses.index[n.buses.country == "FR"])
 
         with xr.open_dataset(profile_filenames["profile_" + car]) as ds:
+            ds = ds.sel(bus=list(fr_buses.intersection(ds.indexes["bus"])))
             if ds.indexes["bus"].empty:
                 continue
 
@@ -502,20 +591,11 @@ def attach_wind_and_solar(
                     distance * submarine_cost + landfall_length * underground_cost
                 )
 
-                # Take 'offwind-float' capital cost for 'float', and 'offwind' capital cost for the rest ('ac' and 'dc')
-                midcar = car.split("-", 2)[1]
-                if midcar == "float":
-                    capital_cost = (
-                        costs.at[car, "capital_cost"]
-                        + costs.at[car + "-station", "capital_cost"]
-                        + connection_cost
-                    )
-                else:
-                    capital_cost = (
-                        costs.at["offwind", "capital_cost"]
-                        + costs.at[car + "-station", "capital_cost"]
-                        + connection_cost
-                    )
+                capital_cost = (
+                    costs.at["offwind", "capital_cost"]
+                    + costs.at[car + "-station", "capital_cost"]
+                    + connection_cost
+                )
                 logger.info(
                     f"Added connection cost of {connection_cost.min():0.0f}-{connection_cost.max():0.0f} Eur/MW/a to {car}"
                 )
@@ -530,6 +610,15 @@ def attach_wind_and_solar(
 
             p_max_pu = ds["profile"].to_pandas()
             p_max_pu.columns = p_max_pu.columns.map(flatten)
+            
+            
+            #Edit for RTE 2050: exclude foreign buses from renewables allocation
+            if "exclude_from_renewables" in n.buses.columns:
+                excl = set(n.buses.index[n.buses["exclude_from_renewables"].fillna(False).astype(bool)])
+                p_max_pu = p_max_pu.loc[:, [b for b in p_max_pu.columns if b.split()[0] not in excl]]
+                bus_bins = [bb for bb in bus_bins if bb.split()[0] not in excl]
+                buses = [b for b in buses if b not in excl]
+
 
             n.add(
                 "Generator",
@@ -553,12 +642,11 @@ def attach_conventional_generators(
     ppl: pd.DataFrame,
     conventional_carriers: list,
     extendable_carriers: dict,
-    renewable_carriers: set,
     conventional_params: dict,
     conventional_inputs: dict,
-    unit_commitment: pd.DataFrame | None = None,
-    fuel_price: pd.DataFrame | None = None,
-) -> None:
+    unit_commitment: pd.DataFrame = None,
+    fuel_price: pd.DataFrame = None,
+):
     """
     Attach conventional generators to the network.
 
@@ -574,8 +662,6 @@ def attach_conventional_generators(
         List of conventional energy carriers.
     extendable_carriers : dict
         Dictionary of extendable energy carriers.
-    renewable_carriers : set
-        Set of carriers added separately in attach_wind_and_solar().
     conventional_params : dict
         Dictionary of conventional generator parameters.
     conventional_inputs : dict
@@ -585,15 +671,12 @@ def attach_conventional_generators(
     fuel_price : pd.DataFrame, optional
         DataFrame containing fuel price data, by default None.
     """
-    if ppl.empty:
-        return
+    carriers = list(set(conventional_carriers) | set(extendable_carriers["Generator"]))
+    fr_buses = set(n.buses.index[n.buses.country == "FR"])
+    #ppl = ppl.query("carrier in @carriers")
 
-    carriers = list(
-        set(conventional_carriers)
-        | set(extendable_carriers["Generator"]) - set(renewable_carriers)
-    )
-
-    ppl = ppl.query("carrier in @carriers").copy()
+    ppl = ppl[ppl.bus.isin(fr_buses)]
+    ppl = ppl.query("carrier in @carriers")
 
     # reduce carriers to those in power plant dataset
     carriers = list(set(carriers) & set(ppl.carrier.unique()))
@@ -603,13 +686,10 @@ def attach_conventional_generators(
     if unit_commitment is not None:
         committable_attrs = ppl.carrier.isin(unit_commitment).to_frame("committable")
         for attr in unit_commitment.index:
-            default = n.components["Generator"].defaults.loc[attr, "default"]
+            default = n.component_attrs["Generator"].loc[attr, "default"]
             committable_attrs[attr] = ppl.carrier.map(unit_commitment.loc[attr]).fillna(
                 default
             )
-            # These values are given per MW, but PyPSA expects them in total.
-            if attr in {"start_up_cost", "shut_down_cost", "stand_by_cost"}:
-                committable_attrs[attr] *= ppl.p_nom
     else:
         committable_attrs = {}
 
@@ -628,7 +708,7 @@ def attach_conventional_generators(
     # Define generators using modified ppl DataFrame
     caps = ppl.groupby("carrier").p_nom.sum().div(1e3).round(2)
     logger.info(f"Adding {len(ppl)} generators with capacities [GW]pp \n{caps}")
-
+       
     n.add(
         "Generator",
         ppl.index,
@@ -655,15 +735,9 @@ def attach_conventional_generators(
             if f"conventional_{carrier}_{attr}" in conventional_inputs:
                 # Values affecting generators of technology k country-specific
                 # First map generator buses to countries; then map countries to p_max_pu
-                df = pd.read_csv(
+                values = pd.read_csv(
                     conventional_inputs[f"conventional_{carrier}_{attr}"], index_col=0
-                )
-                try:
-                    df.columns = df.columns.astype(int)
-                    year = n.snapshots[0].year
-                    values = df[year]
-                except (ValueError, TypeError, KeyError):
-                    values = df.iloc[:, -1]  # take last column if year selection fails
+                ).iloc[:, 0]
                 bus_values = n.buses.country.map(values)
                 n.generators.update(
                     {attr: n.generators.loc[idx].bus.map(bus_values).dropna()}
@@ -671,43 +745,6 @@ def attach_conventional_generators(
             else:
                 # Single value affecting all generators of technology k indiscriminantely of country
                 n.generators.loc[idx, attr] = values
-
-
-def attach_existing_batteries(
-    n: pypsa.Network,
-    costs: pd.DataFrame,
-    ppl: pd.DataFrame,
-) -> None:
-    """Attach existing battery storage units from the power plant dataset."""
-    batt = ppl.query('carrier == "battery"')
-    if batt.empty:
-        return
-
-    add_missing_carriers(n, ["battery"])
-    efficiency = np.sqrt(costs.at["battery inverter", "efficiency"])
-    batt["max_hours"] = batt.max_hours.fillna(batt.max_hours.median())
-
-    n.add(
-        "StorageUnit",
-        batt.index,
-        carrier="battery",
-        bus=batt.bus,
-        p_nom=batt.p_nom,
-        capital_cost=batt.capital_cost,
-        max_hours=batt.max_hours,
-        efficiency_store=efficiency,
-        efficiency_dispatch=efficiency,
-        cyclic_state_of_charge=True,
-    )
-
-    stats = (
-        batt.groupby("country")
-        .p_nom.sum()
-        .div(1e3)
-        .round(3)
-        .sort_values(ascending=False)
-    )
-    logger.info(f"Added {len(batt)} existing battery storage units\n({stats} MW)")
 
 
 def attach_hydro(
@@ -718,7 +755,7 @@ def attach_hydro(
     hydro_capacities: str,
     carriers: list,
     **params,
-) -> None:
+):
     """
     Attach hydro generators and storage units to the network.
 
@@ -742,14 +779,19 @@ def attach_hydro(
     add_missing_carriers(n, carriers)
     add_co2_emissions(n, costs, carriers)
 
-    ror = ppl.query('carrier == "ror"')
-    phs = ppl.query('carrier == "PHS"')
-    hydro = ppl.query('carrier == "hydro"')
+    #ror = ppl.query('carrier == "ror"')
+    #phs = ppl.query('carrier == "PHS"')
+    #hydro = ppl.query('carrier == "hydro"')
+    fr_buses = set(n.buses.index[n.buses.country == "FR"])
+
+    is_fr = ppl.bus.isin(fr_buses)
+    ror   = ppl.query('carrier == "ror"  and bus in @fr_buses')
+    phs   = ppl.query('carrier == "PHS"  and bus in @fr_buses')
+    hydro = ppl.query('carrier == "hydro" and bus in @fr_buses')
 
     country = ppl["bus"].map(n.buses.country).rename("country")
 
     inflow_idx = ror.index.union(hydro.index)
-    inflow_t = pd.DataFrame()
     if not inflow_idx.empty:
         dist_key = ppl.loc[inflow_idx, "p_nom"].groupby(country).transform(normed)
 
@@ -783,7 +825,7 @@ def attach_hydro(
             capital_cost=costs.at["ror", "capital_cost"],
             weight=ror["p_nom"],
             p_max_pu=(
-                inflow_t[ror.index]
+                inflow_t[ror.index]  # pylint: disable=E0606
                 .divide(ror["p_nom"], axis=1)
                 .where(lambda df: df <= 1.0, other=1.0)
             ),
@@ -792,7 +834,7 @@ def attach_hydro(
     if "PHS" in carriers and not phs.empty:
         # fill missing max hours to params value and
         # assume no natural inflow due to lack of data
-        max_hours = params["PHS_max_hours"]
+        max_hours = params.get("PHS_max_hours", 6)
         phs = phs.replace({"max_hours": {0: max_hours, np.nan: max_hours}})
         n.add(
             "StorageUnit",
@@ -808,7 +850,7 @@ def attach_hydro(
         )
 
     if "hydro" in carriers and not hydro.empty:
-        hydro_max_hours = params["hydro_max_hours"]
+        hydro_max_hours = params.get("hydro_max_hours")
 
         assert hydro_capacities is not None, "No path for hydro capacities given."
 
@@ -816,36 +858,45 @@ def attach_hydro(
             hydro_capacities, comment="#", na_values="-", index_col=0
         )
         e_target = hydro_stats["E_store[TWh]"].clip(lower=0.2) * 1e6
-        listed_max_hours = hydro.max_hours.fillna(0)
+        e_installed = hydro.eval("p_nom * max_hours").groupby(hydro.country).sum()
+        e_missing = e_target - e_installed
+        missing_mh_i = hydro.query("max_hours.isnull() or max_hours == 0").index
+        # some countries may have missing storage capacity but only one plant
+        # which needs to be scaled to the target storage capacity
+        missing_mh_single_i = hydro.index[
+            ~hydro.country.duplicated() & hydro.country.isin(e_missing.dropna().index)
+        ]
+        missing_mh_i = missing_mh_i.union(missing_mh_single_i)
 
         if hydro_max_hours == "energy_capacity_totals_by_country":
-            # spread the storage missing from the plant data over all units by p_nom,
-            # since plants with and without listed storage are aggregated per bus
             # watch out some p_nom values like IE's are totally underrepresented
-            e_listed = (hydro.p_nom * listed_max_hours).groupby(hydro.country).sum()
-            e_missing = (e_target - e_listed).clip(lower=0)
-            max_hours_country = e_missing / hydro.groupby("country").p_nom.sum()
-            hydro_max_hours = listed_max_hours + hydro.country.map(max_hours_country)
+            max_hours_country = (
+                e_missing / hydro.loc[missing_mh_i].groupby("country").p_nom.sum()
+            )
 
         elif hydro_max_hours == "estimate_by_large_installations":
-            max_hours_country = e_target / (hydro_stats["p_nom_discharge[GW]"] * 1e3)
-            hydro_max_hours = hydro.country.map(max_hours_country)
+            max_hours_country = (
+                hydro_stats["E_store[TWh]"] * 1e3 / hydro_stats["p_nom_discharge[GW]"]
+            )
         else:
             raise ValueError(f"Unknown hydro_max_hours method: {hydro_max_hours}")
+
+        max_hours_country.clip(0, inplace=True)
 
         missing_countries = pd.Index(hydro["country"].unique()).difference(
             max_hours_country.dropna().index
         )
         if not missing_countries.empty:
             logger.warning(
-                f"No hydro storage totals for {', '.join(missing_countries)}; keeping listed max_hours or assuming max_hours=6."
+                f"Assuming max_hours=6 for hydro reservoirs in the countries: {', '.join(missing_countries)}"
             )
-        hydro_max_hours = hydro_max_hours.fillna(
-            listed_max_hours.where(listed_max_hours > 0)
+        hydro_max_hours = hydro.max_hours.where(
+            (hydro.max_hours > 0) & ~hydro.index.isin(missing_mh_single_i),
+            hydro.country.map(max_hours_country),
         ).fillna(6)
 
-        if params["flatten_dispatch"]:
-            buffer = params["flatten_dispatch_buffer"]
+        if params.get("flatten_dispatch", False):
+            buffer = params.get("flatten_dispatch_buffer", 0.2)
             average_capacity_factor = inflow_t[hydro.index].mean() / hydro["p_nom"]
             p_max_pu = (average_capacity_factor + buffer).clip(upper=1)
         else:
@@ -862,61 +913,77 @@ def attach_hydro(
             marginal_cost=costs.at["hydro", "marginal_cost"],
             p_max_pu=p_max_pu,  # dispatch
             p_min_pu=0.0,  # store
-            # inflow is scaled to EIA generation, which is net generation
-            # including turbine losses
-            efficiency_dispatch=1.0,
+            efficiency_dispatch=costs.at["hydro", "efficiency"],
             efficiency_store=0.0,
             cyclic_state_of_charge=True,
             inflow=inflow_t.loc[:, hydro.index],
         )
 
 
-def attach_renewable_powerplants(
-    n: pypsa.Network, tech_map: dict[str, list[str]], smk_inputs: list[str]
-) -> None:
+#Edit for RTE 2050: Add custom renewables from RTE
+def assign_custom_renewables_from_csv(n, run_name, rte_regions_path):
+    
     """
-    Attach renewable capacities from the GEM dataset to the network.
+    EDIT for RTE 2050
+    Assign renewable installed capacities to generators by region and technology,
+    based on a scenario CSV and p_nom_max-based distribution.
 
-    Args:
-    - n: The PyPSA network to attach the capacities to.
-    - tech_map: A dictionary mapping fuel types to carrier names.
+    Parameters
+    ----------
+    n : pypsa.Network
+    filepath : str
+        Path to CSV file with columns: scenario, region, carrier, capacity_MW
+    run_name : str
+        Scenario name to filter
 
-    Returns:
-    - None
+    Returns
+    -------
+    None – modifies n.generators in place
     """
-    tech_string = ", ".join(tech_map.values())
-    logger.info(
-        f"Using powerplantmatching renewable capacities for carriers {tech_string}."
-    )
+    import pandas as pd
+    
+    fr_buses = set(n.buses.index[n.buses.country == "FR"])
+    df = pd.read_csv(rte_regions_path)
+    df = df[df["scenario"] == run_name]
 
-    df = pd.read_csv(smk_inputs["powerplants"], index_col=0).drop("bus", axis=1)
-    technology_b = ~df.Technology.isin(["Onshore", "Offshore"])
-    df["Fueltype"] = df.Fueltype.where(technology_b, df.Technology).replace(
-        {"Solar": "PV"}
-    )
+    for _, row in df.iterrows():
+        regions = row["region"].split("|")
+        carrier = row["carrier"]
+        cap = row["capacity_MW"]
 
-    for fueltype, carrier in tech_map.items():
-        fn = smk_inputs.get(f"class_regions_{carrier}")
-        class_regions = gpd.read_file(fn)
+    
+        if carrier == "offwind":
+            techs = ["offwind-ac", "offwind-dc", "offwind-float"]
+        else:
+            techs = [carrier]
 
-        df_fueltype = df.query("Fueltype == @fueltype")
-        geometry = gpd.points_from_xy(df_fueltype.lon, df_fueltype.lat)
-        caps = gpd.GeoDataFrame(df_fueltype, geometry=geometry, crs=4326)
-        caps = caps.sjoin(class_regions)
-        caps = caps.groupby(["bus", "bin"]).Capacity.sum()
-        caps.index = caps.index.map(flatten) + " " + carrier
+        gen_i = n.generators.query("carrier in @techs").index
+        gen_i = gen_i[n.generators.loc[gen_i, "bus"].isin(fr_buses)]
+        mask = (n.generators.loc[gen_i, "bus"]
+                .map(n.buses["nuts1"])
+                .isin(regions))
+        gen_i = gen_i[mask]
 
-        n.generators.update({"p_nom": caps.dropna()})
-        n.generators.update({"p_nom_min": caps.dropna()})
+        if gen_i.empty or cap <= 0.0:
+            continue
+
+        weights = n.generators.p_nom_max[gen_i]
+        weights /= weights.sum()
+
+        n.generators.loc[gen_i, "p_nom"] = cap * weights
+        n.generators.loc[gen_i, "p_nom_min"] = n.generators.loc[gen_i, "p_nom"]
+        n.generators.loc[gen_i, "p_nom_extendable"] = False
 
 
+
+    
 def estimate_renewable_capacities(
     n: pypsa.Network,
     year: int,
     tech_map: dict,
-    expansion_limit: float | bool,
+    expansion_limit: bool,
     countries: list,
-) -> None:
+):
     """
     Estimate a different between renewable capacities in the network and
     reported country totals from IRENASTAT dataset. Distribute the difference
@@ -977,281 +1044,248 @@ def estimate_renewable_capacities(
             )
 
 
-def get_available_storage_carriers(carriers: list[str]) -> list[str]:
+#Edit for RTE 2050: Assign minimum flexibility capacity to each bus
+def allocate_with_minimum(weights, total_capacity, min_threshold):
     """
-    Filter and register available storage carriers from a given list.
+    Distributes total_capacity across buses in 'weights', ensuring
+    each gets at least min_threshold if included.
+    Returns a dict: {bus_name: allocated_capacity}
     """
-    implemented = set(STORE_LOOKUP.keys())
-    input_carriers = set(carriers)
+    eligible = weights[weights > 0].sort_values(ascending=False)
 
-    not_implemented = input_carriers - implemented
-    if not_implemented:
-        logger.warning(
-            "The following carriers are not implemented as storage technologies in PyPSA-Eur and will be skipped:\n - "
-            + "\n - ".join(sorted(not_implemented))
-        )
+    # Step 1: allocate minimum to each
+    allocations = {}
+    total_needed = min_threshold * len(eligible)
 
-    available_carriers = sorted(input_carriers & implemented)
+    # Step 2: if total_needed > total_capacity, reduce recipients
+    while total_needed > total_capacity and len(eligible) > 0:
+        eligible = eligible[:-1]  # drop lowest-weight bus
+        total_needed = min_threshold * len(eligible)
 
-    return available_carriers
+    if len(eligible) == 0:
+        return {}  # can't assign to any bus
 
+    # Step 3: assign min_threshold to each selected
+    for bus in eligible.index:
+        allocations[bus] = min_threshold
 
-def attach_storageunits(
-    n: pypsa.Network,
-    costs: pd.DataFrame,
-    buses_i: pd.Index,
-    extendable_carriers: list,
-    max_hours: dict,
-) -> None:
-    """
-    Attach storage units to the network.
+    # Step 4: redistribute remainder by weight
+    remainder = total_capacity - min_threshold * len(eligible)
+    if remainder > 0:
+        w_normalized = eligible / eligible.sum()
+        for bus in eligible.index:
+            allocations[bus] += remainder * w_normalized[bus]
 
-    Parameters
-    ----------
-    n : pypsa.Network
-        The PyPSA network to attach the storage units to.
-    costs : pd.DataFrame
-        DataFrame containing the cost data.
-    buses_i : list
-        List of high voltage electricity buses.
-    extendable_carriers : list
-        List of extendable storage units carrier names.
-    max_hours : dict
-        Dictionary of maximum hours for storage units.
-    """
-    available_carriers = get_available_storage_carriers(extendable_carriers)
-    n.add("Carrier", available_carriers)
+    return allocations
 
-    for carrier in available_carriers:
-        max_hour = max_hours.get(carrier)
-        if max_hour is None:
-            logger.warning(f"No max_hours defined for carrier '{carrier}'. Skipping.")
-            continue
+#Edit for RTE 2050: Add power-to-gas-to-power flexibility to buses
+def add_flexibility(n, flexibility_csv, scenario_name):
+    import pandas as pd
+    import numpy as np
 
-        lookup = STORE_LOOKUP[carrier]
-        if "bicharger" in lookup:
-            lookup_charge = lookup_discharge = lookup["bicharger"]
-        else:
-            lookup_charge = lookup["charger"]
-            lookup_discharge = lookup["discharger"]
+    MIN_P_NOM = {
+        "p2g": 100.0,
+        "g2p_OCG": 50.0,
+        "g2p_CCG": 400.0,
+    }
 
-        roundtrip_correction = lookup.get("roundtrip_correction", 1)
-
-        efficiency_store = costs.at[lookup_charge, "efficiency"] ** roundtrip_correction
-        efficiency_dispatch = (
-            costs.at[lookup_discharge, "efficiency"] ** roundtrip_correction
-        )
-
-        # A dispatched-basis `max_hours` counts hours at rated output, so the store must
-        # be larger by 1/efficiency_dispatch
-        if lookup.get("energy_basis") == "dispatched":
-            max_hour /= efficiency_dispatch
-            logger.info(
-                f"'{carrier}' max_hours counts hours at rated output; sizing its store "
-                f"to {max_hour:.2f} h at efficiency_dispatch={efficiency_dispatch:.2f}."
-            )
-
-        n.add(
-            "StorageUnit",
-            buses_i,
-            " " + carrier,
-            bus=buses_i,
-            carrier=carrier,
-            p_nom_extendable=True,
-            capital_cost=costs.at[carrier, "capital_cost"],
-            marginal_cost=costs.at[carrier, "marginal_cost"],
-            efficiency_store=efficiency_store,
-            efficiency_dispatch=efficiency_dispatch,
-            max_hours=max_hour,
-            cyclic_state_of_charge=True,
-            lifetime=costs.at[carrier, "lifetime"],
-        )
-
-    logger.info(
-        "Add the following technologies as storage units:\n - "
-        + "\n - ".join(available_carriers)
+    lookup_scenario = (
+        scenario_name[:-2] if scenario_name.endswith("cp") 
+        else scenario_name
     )
 
+    df = pd.read_csv(flexibility_csv)
+    df = df[df["scenario"] == lookup_scenario]
+    if df.empty:
+        raise ValueError(f"No flexibility rows for '{lookup_scenario}'")
 
-def attach_stores(
-    n: pypsa.Network,
-    costs: pd.DataFrame,
-    buses_i: pd.Index,
-    extendable_carriers: list,
-) -> None:
-    """
-    Attach stores to the network.
+    
+    load_buses = [b for b in n.loads.bus.unique() if b in n.buses.index]
+    fr_load_buses = n.buses.loc[load_buses]
+    fr_load_buses = fr_load_buses[fr_load_buses.country == "FR"].index
+    load_profile = n.loads_t.p_set[fr_load_buses].mean(axis=0)
+    weights_load = load_profile / load_profile.sum()
 
-    Parameters
-    ----------
-    n : pypsa.Network
-        The PyPSA network to attach the stores to.
-    costs : pd.DataFrame
-        DataFrame containing the cost data.
-    buses_i : list
-        List of high voltage electricity buses.
-    extendable_carriers : list
-        List of extendable storage carrier names.
-    """
-    available_carriers = get_available_storage_carriers(extendable_carriers)
-    n.add("Carrier", available_carriers)
+    ren_carriers = [
+        "onwind", "offwind-ac", "offwind-dc", "offwind-float", "solar", "ror", "hydro"
+    ]
+    gen = n.generators.copy()
+    gen = gen[gen.carrier.isin(ren_carriers) & gen.bus.str.startswith("FR0")]
+    ren_capacity = gen.groupby("bus").p_nom.sum()
+    ren_capacity = ren_capacity.reindex(fr_load_buses, fill_value=0.0)
+    if ren_capacity.sum() > 0:
+        weights_ren = ren_capacity / ren_capacity.sum()
+    else:
+        weights_ren = pd.Series(1.0 / len(fr_load_buses), index=fr_load_buses)
 
-    for carrier in available_carriers:
-        lookup = STORE_LOOKUP[carrier]
-        lookup_store = lookup["store"]
-        if "bicharger" in lookup:
-            lookup_charge = lookup_discharge = lookup["bicharger"]
+    for _, row in df.iterrows():
+        tech = row["tech"]
+        typ = row["type"]
+        carrier = row["carrier"]
+        p_nom_total = row["p_nom"]
+        e_nom_total = row.get("e_nom", np.nan)
+        eff = row.get("efficiency", 1.0)
+        eff_store = row.get("efficiency_store", 1.0)
+        eff_dispatch = row.get("efficiency_dispatch", 1.0)
+        cost = row.get("marginal_cost", 0.0)
+
+        if typ == "link":
+            if tech.lower() == "p2g":
+                min_p_nom = MIN_P_NOM.get("p2g", 0.0)
+                allocations = allocate_with_minimum(weights_ren, p_nom_total, min_p_nom)
+                for bus_name, p_nom in allocations.items():
+                    h2_bus = f"h2_store_{bus_name}"
+                    link_name = f"{tech}_{bus_name}"
+                    if h2_bus not in n.buses.index:
+                        n.add("Bus", h2_bus, carrier="H2")
+                        n.buses.loc[h2_bus, ['x', 'y']] = n.buses.loc[bus_name, ['x', 'y']]
+                    if link_name not in n.links.index:
+                        n.add("Link",
+                              name=link_name,
+                              bus0=bus_name,
+                              bus1=h2_bus,
+                              carrier=carrier,
+                              efficiency=eff,
+                              p_nom=p_nom,
+                              p_min_pu=0.0,
+                              p_max_pu=1.0,
+                              marginal_cost=cost,
+                              tech=tech)
+
+            elif tech.lower().startswith("g2p"):
+                min_p_nom = MIN_P_NOM.get(tech, 0.0)
+                allocations = allocate_with_minimum(weights_load, p_nom_total, min_p_nom)
+                for bus_name, p_nom in allocations.items():
+                    h2_bus = f"h2_store_{bus_name}"
+                    link_name = f"{tech}_{bus_name}"
+                    if h2_bus not in n.buses.index:
+                        n.add("Bus", h2_bus, carrier="H2")
+                        n.buses.loc[h2_bus, ['x', 'y']] = n.buses.loc[bus_name, ['x', 'y']]
+                    if link_name not in n.links.index:
+                        n.add("Link",
+                              name=link_name,
+                              bus0=h2_bus,
+                              bus1=bus_name,
+                              carrier=carrier,
+                              efficiency=eff,
+                              p_nom=p_nom,
+                              p_min_pu=0.0,
+                              p_max_pu=1.0,
+                              marginal_cost=cost,
+                              tech=tech)
+
+        elif typ == "store":
+            for bus_name, w in weights_ren.items():
+                tech_bus = f"{tech}_{bus_name}"
+                if tech_bus not in n.buses.index:
+                    n.add("Bus", tech_bus, carrier="H2")
+                    n.buses.loc[tech_bus, ["x", "y"]] = n.buses.loc[bus_name, ["x", "y"]]
+                store_name = f"{tech}_{bus_name}"
+                if store_name not in n.stores.index:
+                    n.add("Store",
+                          name=store_name,
+                          bus=tech_bus,
+                          e_nom=(w * e_nom_total) if not pd.isna(e_nom_total) else 0.0,
+                          e_cyclic=True,
+                          carrier=carrier,
+                          marginal_cost=cost,
+                          tech=tech)
+
+        elif typ == "storage_unit":
+            for bus_name, w in weights_load.items():
+                batt_name = f"{tech}_{bus_name}"
+                if batt_name not in n.storage_units.index:
+                    n.add("StorageUnit",
+                          name=batt_name,
+                          bus=bus_name,
+                          carrier=carrier,
+                          p_nom=(w * p_nom_total),
+                          efficiency_store=eff_store,
+                          efficiency_dispatch=eff_dispatch,
+                          e_nom=(w * e_nom_total) if not pd.isna(e_nom_total) else 0.0,
+                          marginal_cost=cost,
+                          cyclic_state_of_charge=True,
+                          tech=tech)
+
         else:
-            lookup_charge = lookup["charger"]
-            lookup_discharge = lookup["discharger"]
-
-        roundtrip_correction = lookup.get("roundtrip_correction", 1)
-
-        bus_names = buses_i + f" {carrier}"
-        charge_name = "Electrolysis" if lookup_charge == "electrolysis" else "charger"
-        discharge_name = (
-            "Fuel Cell" if lookup_discharge == "fuel cell" else "discharger"
-        )
-
-        discharge_capital_cost = (
-            0.0 if "bicharger" in lookup else costs.at[lookup_discharge, "capital_cost"]
-        )
-        if lookup_discharge == "fuel cell":
-            # NB: fuel cell investment cost is per MWel
-            discharge_capital_cost *= costs.at[lookup_discharge, "efficiency"]
-
-        store_capital_cost = costs.at[lookup_store, "capital_cost"]
-        if lookup.get("energy_basis") == "dispatched":
-            # convert cost per MWh dispatched to cost per MWh stored
-            store_capital_cost *= (
-                costs.at[lookup_discharge, "efficiency"] ** roundtrip_correction
-            )
-
-        n.add(
-            "Bus",
-            bus_names,
-            location=buses_i,
-            carrier=carrier,
-            x=n.buses.loc[list(buses_i)].x.values,
-            y=n.buses.loc[list(buses_i)].y.values,
-        )
-
-        n.add(
-            "Store",
-            bus_names,
-            bus=bus_names,
-            e_cyclic=True,
-            e_nom_extendable=True,
-            carrier=carrier,
-            capital_cost=store_capital_cost,
-            lifetime=costs.at[lookup_store, "lifetime"],
-        )
-
-        n.add("Carrier", [f"{carrier} {charge_name}", f"{carrier} {discharge_name}"])
-
-        n.add(
-            "Link",
-            bus_names,
-            suffix=f" {charge_name}",
-            bus0=buses_i,
-            bus1=bus_names,
-            carrier=f"{carrier} {charge_name}",
-            efficiency=costs.at[lookup_charge, "efficiency"] ** roundtrip_correction,
-            capital_cost=costs.at[lookup_charge, "capital_cost"],
-            p_nom_extendable=True,
-            marginal_cost=costs.at[lookup_charge, "marginal_cost"],
-            lifetime=costs.at[lookup_charge, "lifetime"],
-        )
-
-        n.add(
-            "Link",
-            bus_names,
-            suffix=f" {discharge_name}",
-            bus0=bus_names,
-            bus1=buses_i,
-            carrier=f"{carrier} {discharge_name}",
-            efficiency=costs.at[lookup_discharge, "efficiency"] ** roundtrip_correction,
-            capital_cost=discharge_capital_cost,
-            p_nom_extendable=True,
-            marginal_cost=costs.at[lookup_discharge, "marginal_cost"],
-            lifetime=costs.at[lookup_discharge, "lifetime"],
-        )
-
-    logger.info(
-        "Add the following storage technologies as stores and links:\n - "
-        + "\n - ".join(available_carriers)
-    )
+            raise ValueError(f"Unknown flexibility type: {typ}")
 
 
-def main(
-    n: pypsa.Network,
-    inputs,
-    params,
-    costs: pd.DataFrame,
-) -> None:
-    logger.info("Adding electricity components")
-    foresight = params.foresight
 
+
+
+
+
+
+if __name__ == "__main__":
+    if "snakemake" not in globals():
+        from scripts._helpers import mock_snakemake
+
+        snakemake = mock_snakemake("add_electricity", clusters=100)
+    configure_logging(snakemake)  # pylint: disable=E0606
+    set_scenario_config(snakemake)
+
+    params = snakemake.params
+    max_hours = params.electricity["max_hours"]
     landfall_lengths = {
         tech: settings["landfall_length"]
         for tech, settings in params.renewable.items()
-        if "landfall_length" in settings
+        if "landfall_length" in settings.keys()
     }
 
-    if inputs.powerplants:
-        ppl = load_and_aggregate_powerplants(
-            inputs.powerplants,
-            costs,
-            consider_efficiency_classes=params.clustering[
-                "consider_efficiency_classes"
-            ],
-            aggregation_strategies=params.clustering["aggregation_strategies"],
-            exclude_carriers=params.clustering["exclude_carriers"],
-            estimate_efficiencies=params.conventional["estimate_efficiencies"],
-        )
-    else:
-        ppl = pd.DataFrame()
+    n = pypsa.Network(snakemake.input.base_network)
+
+    time = get_snapshots(snakemake.params.snapshots, snakemake.params.drop_leap_day)
+    n.set_snapshots(time)
+
+    Nyears = n.snapshot_weightings.objective.sum() / 8760.0
+
+    costs = load_costs(
+        snakemake.input.tech_costs,
+        params.costs,
+        max_hours,
+        Nyears,
+    )
+
+    ppl = load_and_aggregate_powerplants(
+        snakemake.input.powerplants,
+        costs,
+        params.consider_efficiency_classes,
+        params.aggregation_strategies,
+        params.exclude_carriers,
+    )
 
     attach_load(
         n,
-        inputs["load"],
-        params.load["scaling_factor"],
+        snakemake.input.load,
+        snakemake.input.busmap,
+        params.scaling_factor,
     )
 
     set_transmission_costs(
         n,
         costs,
-        params.lines["length_factor"],
-        params.links["length_factor"],
+        params.line_length_factor,
+        params.link_length_factor,
     )
 
     renewable_carriers = set(params.electricity["renewable_carriers"])
     extendable_carriers = params.electricity["extendable_carriers"]
     conventional_carriers = params.electricity["conventional_carriers"]
-    if params.sector["enabled"]:
-        # with myopic or perfect foresight, add_existing_baseyear adds nuclear as links
-        sector_carriers = SECTOR_CARRIERS | (
-            {"nuclear"} if foresight != "overnight" else set()
-        )
-        conventional_carriers = sorted(set(conventional_carriers) - sector_carriers)
-        extendable_carriers = {
-            c: sorted(set(carriers) - sector_carriers)
-            for c, carriers in extendable_carriers.items()
-        }
     conventional_inputs = {
-        k: v for k, v in inputs.items() if k.startswith("conventional_")
+        k: v for k, v in snakemake.input.items() if k.startswith("conventional_")
     }
 
     if params.conventional["unit_commitment"]:
-        unit_commitment = pd.read_csv(inputs.unit_commitment, index_col=0)
+        unit_commitment = pd.read_csv(snakemake.input.unit_commitment, index_col=0)
     else:
         unit_commitment = None
 
     if params.conventional["dynamic_fuel_price"]:
         fuel_price = pd.read_csv(
-            inputs.fuel_price, index_col=0, header=0, parse_dates=True
+            snakemake.input.fuel_price, index_col=0, header=0, parse_dates=True
         )
-        fuel_price = fuel_price.reindex(n.snapshots, method="ffill")
+        fuel_price = fuel_price.reindex(n.snapshots).ffill()
     else:
         fuel_price = None
 
@@ -1261,66 +1295,73 @@ def main(
         ppl,
         conventional_carriers,
         extendable_carriers,
-        renewable_carriers,
-        conventional_params=params.conventional,
-        conventional_inputs=conventional_inputs,
+        params.conventional,
+        conventional_inputs,
         unit_commitment=unit_commitment,
         fuel_price=fuel_price,
     )
-
+    
     attach_wind_and_solar(
         n,
         costs,
-        inputs,
+        snakemake.input,
         renewable_carriers,
         extendable_carriers,
-        params.lines["length_factor"],
+        params.line_length_factor,
         landfall_lengths,
     )
-
+    print(">>> assign_custom_renewables_from_csv() called")
+    print("    run_name =", snakemake.config.get("run", "[MISSING]"))
+    print("    rte_regions_path =", snakemake.input.get("rte_regions_path", "[MISSING]"))
+    
     if "hydro" in renewable_carriers:
-        p = params.renewable["hydro"].copy()
-        carriers = p.pop("carriers")
+        p = params.renewable["hydro"]
+        carriers = p.pop("carriers", [])
         attach_hydro(
             n,
             costs,
             ppl,
-            inputs.profile_hydro,
-            inputs.hydro_capacities,
+            snakemake.input.profile_hydro,
+            snakemake.input.hydro_capacities,
             carriers,
             **p,
         )
 
     estimate_renewable_caps = params.electricity["estimate_renewable_capacities"]
     if estimate_renewable_caps["enable"]:
-        if foresight != "overnight":
+        if params.foresight != "overnight":
             logger.info(
                 "Skipping renewable capacity estimation because they are added later "
-                "in add_existing_baseyear with foresight mode 'myopic'."
+                "in rule `add_existing_baseyear` with foresight mode 'myopic'."
             )
         else:
             tech_map = estimate_renewable_caps["technology_mapping"]
-            tech_map = {k: v for k, v in tech_map.items() if v in renewable_carriers}
             expansion_limit = estimate_renewable_caps["expansion_limit"]
             year = estimate_renewable_caps["year"]
 
-            if estimate_renewable_caps["from_powerplantmatching"]:
-                attach_renewable_powerplants(n, tech_map, inputs)
+            if estimate_renewable_caps["from_gem"]:
+                attach_GEM_renewables(n, tech_map, snakemake.input)
 
-            if estimate_renewable_caps["from_irenastat"]:
-                estimate_renewable_capacities(
-                    n, year, tech_map, expansion_limit, params.countries
-                )
+            estimate_renewable_capacities(
+                n, year, tech_map, expansion_limit, params.countries
+            )
 
     update_p_nom_max(n)
 
-    max_hours = params.electricity["max_hours"]
-    attach_storageunits(
-        n, costs, n.buses.index, extendable_carriers["StorageUnit"], max_hours
-    )
-    attach_stores(n, costs, n.buses.index, extendable_carriers["Store"])
+    #attach_storageunits(n, costs, extendable_carriers, max_hours)
+    #attach_stores(n, costs, extendable_carriers)
+    
+    add_flexibility(
+        n=n,
+        flexibility_csv=snakemake.input.flexibility_technologies,
+        scenario_name=snakemake.config["run"]["name"],
+        )
+    sanitize_carriers(n, snakemake.config)
+    if "location" in n.buses:
+        sanitize_locations(n)
 
-    if params.electricity["estimate_battery_capacities"]:
-        attach_existing_batteries(n, costs, ppl)
+    n.meta = dict(snakemake.config, **dict(wildcards=dict(snakemake.wildcards)))
+    n.export_to_netcdf(snakemake.output[0])
 
-    logger.info("Completed electricity components")
+
+
